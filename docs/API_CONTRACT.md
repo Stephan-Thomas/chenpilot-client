@@ -15,6 +15,7 @@ Environment variables beginning with `NEXT_PUBLIC_` are browser-visible configur
 - Public API, agent, and socket origins are parsed at startup. Production requires HTTPS; credentials, fragments, malformed URLs, and non-HTTP(S) schemes are rejected. HTTP is permitted only in development/test for local backend origins.
 - `ApiService` uses a single configured Axios instance (`this.api`) for application requests (including authentication, credential verification, session revocation, and refresh calls). It attaches `Authorization: Bearer <access-token>` when a token is present, and includes diagnostic `X-Correlation-ID` headers, timeouts, and response interceptors. Its explicit refresh call and the 401 interceptor send `POST /auth/refresh` with cookies (`withCredentials: true`).
 - Next.js rewrites `/horizon/:path*` to `${NEXT_PUBLIC_API_BASE_URL || 'http://localhost:2333'}/proxy/:path*`. `horizonFetch` calls the local `/horizon` path; keep the backend `/proxy/:path*` handler available. Stellar Horizon reads made through `horizonFetch` are in `src/store/slices/accountSlice.ts`, not these service endpoint lists.
+- The full Horizon proxy URL (`<origin>/horizon`) is resolved lazily by `getHorizonProxyUrl()` in `src/config/env.ts`. This function must be called at runtime (inside a component, hook, or event handler) and must not be read at module-initialisation time. On the server it returns the relative path `/horizon`; in the browser it returns `${window.location.origin}/horizon`. Do not store the return value in a module-level constant.
 - `NEXT_PUBLIC_STELLAR_NETWORK` must be explicitly set to `mainnet` or `testnet` for the UI to identify the active network. Missing or unsupported values display `Network unknown`; do not infer it from `NODE_ENV`. The backend Horizon proxy and payment execution service must be configured for the same network. This frontend configuration does not itself switch backend networks.
 - `ApiResponse<T>` is the declared envelope for many methods:
 
@@ -32,14 +33,41 @@ Environment variables beginning with `NEXT_PUBLIC_` are browser-visible configur
 - A 401 on an `ApiService` request triggers one queued refresh attempt and then retries the original request once. If refresh fails, local auth is cleared and the browser is sent to `/auth/login`. The auth UI may show the rejected thunk/error message.
 - Requests may include `X-Correlation-ID`. This is a safe diagnostic identifier, not authentication or a payload field. The backend MAY echo `X-Correlation-ID` or `X-Request-ID` in the response. The client keeps the value in structured diagnostic details and logs only status, method/code, and correlation metadata; prompts, tokens, private keys, wallet secrets, and response payloads are excluded. Backend log correlation support is not currently guaranteed by this contract.
 - The retry interceptor retries eligible network failures and the configured 408, 429, and 5xx statuses, subject to method safety; 503 is retried for any method. It exposes retry state to the UI. This is transport retry behavior, not an application error envelope.
+- **Notification History**: Transient toasts and asynchronous transaction/agent event notices are archived in client-side state (`uiSlice.notifications`) with explicit read and clear controls (#318). Only non-sensitive metadata (outcome status, timestamp, transaction hash, category, message, and target route link such as `/transactions` or `/chat`) is persisted. The history is bounded to 20 items and is strictly user-scoped; all stored notifications are cleared on logout (`clearUserScopedStorage`).
 - Contact wrappers specially handle 404: `GET /contacts` becomes `{ success: true, data: [], message: ... }`; contact create/update/delete become `{ success: false, status: 404, message: ... }`. Other failures reject. The contacts page and send flow now use these wrappers; contact requests are blocked while the browser is offline and are not queued.
 - Agent query wrappers catch failures and return `result.success: false`. Messages containing `invalid query`, `timeout`, or `network` map to friendly text; other failures use a generic unavailable/query-failed message. Chat displays the returned error/message to the user.
 - The Google sign-in surface displays the caught error text. The liquidity widget displays generic inline errors (`Failed to fetch liquidity data` or `Error loading liquidity statistics`) rather than the backend message.
 - Login/register forms dispatch auth thunks; the backend response contract is documented in the Authentication Endpoints table below.
 
+### Error Codes Consumed by Wallet Screens (#544)
+
+Wallet, send and agent screens consume the codes below. "Automatic retry" means
+`src/utils/retryUtils.ts` may replay the request; agent `errorKind` retry is a
+separate user-driven decision (`isRetryableErrorKind`). No code in this table
+causes a state-changing payment to be replayed automatically: requests marked
+`paymentOperation` are never retried, even on `503`.
+
+| Code | Source and shape | Automatic retry | User-facing treatment | Verified by |
+| --- | --- | --- | --- | --- |
+| `REAUTH_REQUIRED` | `401`/`403` body code on sensitive account/settings actions, e.g. `{ "code": "REAUTH_REQUIRED", "maxAgeSeconds": 300 }` | No; the 401 refresh interceptor explicitly rethrows it | Password step-up prompt; local auth is not cleared and no logout redirect occurs | `walletErrorCodes.test.ts`, `reauth.test.ts` |
+| `protocol_error` | `200` from `POST /query` whose body fails `parseAgentEnvelope` | No; the request already succeeded at transport level | `result.success: false` with a generic "could not understand" message; never rendered as a successful answer | `walletErrorCodes.test.ts`, `agentEnvelope.test.ts` |
+| `timeout` | `ECONNABORTED`/`ETIMEDOUT`, a "timeout" message, or HTTP `408`/`504` | Yes for read-only requests; state-changing queries show **Check status** instead of a retry | "Taking longer than expected"; the user is warned the action may still be running | `walletErrorCodes.test.ts`, `agentServiceTimeout.test.ts` |
+| `network` | `ERR_NETWORK`, no HTTP response, or a "network" message | Yes on idempotent methods only | "Check your internet connection and try again" | `walletErrorCodes.test.ts` |
+| `server` | `429` or any `5xx` (including `503`) | Classification: yes. Transport replay: idempotent methods only, except `503` on any non-payment method | Generic unavailable copy; `503` health bodies may be reported as degraded rather than as a blank outage | `walletErrorCodes.test.ts`, `retryUtils.test.ts`, `agentServiceHealth.test.ts` |
+| `unknown` | Anything the classifier cannot categorize | Yes | Generic unavailable copy; no backend detail is shown | `walletErrorCodes.test.ts` |
+| `invalid_query` | Other `4xx`, or a message containing "invalid query" | No; the same prompt would fail again | "I didn't understand that…" rephrase prompt; no retry button | `walletErrorCodes.test.ts`, `agentServiceRetry.test.ts` |
+| `unauthenticated` | `401`/`403` from the agent, or "not authenticated" | No | "Please sign in again to continue"; no automatic logout for the agent path | `walletErrorCodes.test.ts` |
+| `not_found` | `200 { "status": "not_found" }` from `GET /query/{clientRequestId}/status` | State-changing queries are resent only after `not_found`, with the same `clientRequestId` | Treated as "the backend never saw this action" | `walletErrorCodes.test.ts`, `agentServiceRetry.test.ts` |
+| `completed` / `pending` | `200` status values from the same endpoint | No resend | The late result replaces the failed reply, or the user is asked to check again shortly | `walletErrorCodes.test.ts` |
+| `unknown` status | Missing/unreachable status endpoint | No resend without explicit user confirmation | Asks the user to check transaction history before "Retry anyway" | `walletErrorCodes.test.ts`, `agentServiceRetry.test.ts` |
+
+Transport codes `408`, `429` and `5xx` come from `RETRY_CONFIG.RETRYABLE_STATUS_CODES`;
+`401` is owned by the token-refresh interceptor, and contact `404` has its own
+wrapper contract under "Error Handling And User Messages" above.
+
 ## Privacy-Safe Authentication Errors (Account-Enumeration Resistance)
 
-Login and registration errors are normalized on the client before reaching the user.  `AuthService.normalizeLoginError` and `AuthService.normalizeRegisterError` collapse **all** backend failure reasons — including wrong password, user-not-found, email-already-taken, 401, and 409 responses — into a single generic message.  The raw backend message is written only to `console.error` (a redacted log) and is never surfaced in a toast, inline error, or any other UI element.
+Login and registration errors are normalized on the client before reaching the user.  `AuthService.normalizeLoginError` and `AuthService.normalizeRegisterError` collapse **all** backend failure reasons — including wrong password, user-not-found, email-already-taken, 401, and 409 responses — into a single generic message.  Both methods accept an optional `lang` parameter to return the generic message localized to the user's active language (#295).  The raw backend message is written only to `console.error` (a redacted log) and is never surfaced in a toast, inline error, or any other UI element.
 
 This means:
 
@@ -248,6 +276,29 @@ Pagination (#264):
 - **One request at a time:** a page request is skipped while another is in flight or when there is nothing older. A failed page keeps the cursor and shows "Retry loading older messages".
 - **Scroll position:** the history view records `scrollTop`/`scrollHeight` before requesting an older page and shifts `scrollTop` by the added height after it is prepended (`usePrependScrollAnchor`), so the view does not jump.
 
+## Notification Preferences (#301)
+
+**Proposed; backend support not yet confirmed.** These routes are used by `NotificationPreferencesSection` (Settings → Notifications) through `apiService`.
+
+| Endpoint | Request example | Success response example | UI surface / behavior |
+| --- | --- | --- | --- |
+| `GET /users/me/notification-preferences` | No body; bearer token. | `{"transactions":true,"chat":false}` | Loads the saved values into controlled checkboxes. `404`/`501` shows the controls as unavailable; other failures show "Try again". |
+| `PUT /users/me/notification-preferences` | `{"transactions":true,"chat":false}` (full object) | The saved object | Sent on every toggle. On failure the checkbox reverts to the saved value and a "Retry" re-sends the same change. |
+
+Both fields are booleans. A response missing either field is treated as a load failure.
+
+## Message Translation (#83)
+
+**Proposed; backend support not yet confirmed.**
+
+| Endpoint | Request example | Success response example | UI surface / behavior |
+| --- | --- | --- | --- |
+| `POST /translate` | `{"text":"¿Cuál es el saldo de mi cartera?","targetLanguage":"en"}` | `{"translatedText":"What is my wallet balance?","detectedLanguage":"es"}` | `MessageTranslation` under chat messages. Failures (including 404/501) show "Translation is unavailable right now." |
+
+- **When the button appears:** a "Translate to <language>" button shows only on messages that `detectLanguage` (`src/lib/translation.ts`) identifies as a different language from the user's preference. Detection is a lightweight client heuristic for en/ar/es/fr.
+- **Display:** the translation appears inline below the message, labelled "Translated from <language>". The original text is never replaced, and the button toggles the translation off again.
+- **Preference:** set under Settings → Language → "Translate messages into" (`ui.translationLanguage`, stored in `localStorage["translation_language"]`). The default, "Same as app language", follows the UI language.
+
 ## Authentication Endpoints
 
 ### Auth Validation Errors (#258)
@@ -281,6 +332,8 @@ Field names map onto form inputs `email`, `password` and `name`. The aliases `us
 - The login/register thunks reject with this normalized payload (`rejectWithValue`). They still return mock users today (see the note below), so the mapping takes effect once they call `apiService.login` / `apiService.register`.
 
 `User` response fields are `id`, `email`, `name`, `address`, `publicKey`, `isDeployed`, `isFunded`, `tokenType`, `authProvider`, `isEmailVerified`, `createdAt`, and `updatedAt`. `RegisterResponse` additionally declares `stellarAccount`, the backward-compatible `starknetAccount` alias, and `setupStatus` with funding/deployment results.
+
+The client validates successful login, registration, and Google-auth response bodies at the API boundary before accepting their token. Profile user envelopes are validated before Redux can store them. Malformed bodies reject with `BackendResponseValidationError`; unknown additional fields are allowed for forward compatibility. The backend must keep the documented required fields and response types.
 
 | Endpoint | Request example | Success response example | UI surface / behavior |
 | --- | --- | --- | --- |
@@ -393,13 +446,15 @@ Protected settings actions include password changes, MFA changes, and device man
 
 The service includes methods for Stellar/Starknet account and funding paths. `getAccountTransactions` is used by the account transaction flow.
 
+The `StellarTransaction` data model includes a `status` field that can be `'success'`, `'pending'`, or `'failed'`, distinct from the boolean `successful` flag which indicates whether the transaction settled on chain. The status filter on the transaction history page allows users to narrow results by outcome.
+
 | Endpoint | Request example | Success response example | UI surface / behavior |
 | --- | --- | --- | --- |
 | `POST /auth/starknet/deploy` | `{}` | `{"success":true,"data":{"transactionHash":"0xabc","contractAddress":"0xdef"}}` | Service method; Starknet deploy route. |
 | `GET /auth/starknet/balance` | No body; bearer token when available. | `{"success":true,"data":{"hasBalance":true,"balance":"12.5","required":"1","nativeBalance":"12.5"}}` | Service method; Starknet balance route. |
 | `GET /auth/starknet/status` | No body; bearer token when available. | `{"success":true,"data":{"isDeployed":true,"isFunded":true,"address":"G...","publicKey":"G..."}}` | Service method; Starknet status route. |
 | `POST /auth/funding/fund-account` | `{}` | `{"success":true,"data":{"transactionHash":"0xabc","amount":"10"}}` | Service method; funding route. |
-| `GET /auth/funding/auto-funding-stats` | No body. | `{"success":true,"data":{"totalFunded":10,"totalAccounts":8,"averageAmount":"5.25"}}` | Service method; funding statistics route. |
+| `GET /auth/funding/auto-funding-stats` | No body. | `{"success":true,"data":{"totalFunded":10,"totalAccounts":8,"averageAmount":"5.25"}}` | Service method; funding statistics route. Responses are validated against `autoFundingStatsResponseSchema`; empty or malformed envelopes reject with `BackendResponseValidationError` rather than being treated as zeroed statistics. |
 | `GET /auth/funding/funded-account-balance` | No body. | `{"success":true,"data":{"balance":"10","hasBalance":true}}` | Service method only; no direct screen caller found. |
 | `POST /auth/funding/batch-fund` | `{"amounts":["1","2.5"]}` | `{"success":true,"data":{"transactionHashes":["0xabc","0xdef"],"totalAmount":"3.5"}}` | Service method only; no direct screen caller found. |
 | `GET /account/{userId}/transactions?page={page}&limit={limit}` | `GET /account/u1/transactions?page=1&limit=10` | `{"success":true,"data":{"transactions":[],"total":0,"page":1,"limit":10}}` | Account transaction thunk/dashboard; errors are stored in account state. |
@@ -412,6 +467,10 @@ The service includes methods for Stellar/Starknet account and funding paths. `ge
 - **Testnet-Only Data**: Automated tests and client requests must strictly use testnet addresses (`G...`) and never transmit real mainnet credentials or private keys.
 - **Contract Tests**: Verified in [`src/services/__tests__/apiContracts.test.ts`](../src/services/__tests__/apiContracts.test.ts).
 | `GET /account/{userId}/transactions?page={page}&limit={limit}` | `GET /account/u1/transactions?page=1&limit=10` | `{"success":true,"data":{"transactions":[{"id":"tx1","hash":"abc...","ledger":123,"created_at":"2026-01-01T00:00:00Z","source_account":"G...","fee_charged":"100","operation_count":1,"successful":true,"operations":[],"memo":"invoice-42","memo_type":"text"}],"total":1,"page":1,"limit":10}}` | Account transaction thunk/dashboard; errors are stored in account state. `memo` and `memo_type` are optional. `memo_type` may be `text`, `id`, `hash`, or `return`. The transactions page renders the memo below operations with a type badge; values longer than 40 characters are truncated in the UI with the full value accessible via the element's `title` attribute. |
+
+Balance and transaction envelopes are validated against the required fields and primitive types before leaving the service boundary. The transactions page also validates Horizon records before mapping or storing them. Malformed responses reject with a normalized `BackendResponseValidationError`; this is client-side validation and does not change the endpoint contract.
+
+Transaction-history reads pass an `AbortSignal` through the Horizon fetch. The transactions route aborts its initial, refresh, retry, and older-page reads when unmounted or when the active account changes. Cancellation is client-side; no additional backend endpoint or response shape is required.
 
 ### Transaction Schema & Direction Contract
 
@@ -455,6 +514,10 @@ When contacting an experimental backend that lacks dedicated `/contacts` routes:
 - `PUT /contacts/{id}`: Catches HTTP 404 and returns `{ success: false, status: 404, message: "Contact updates are available through the chat interface" }`.
 - `DELETE /contacts/{id}`: Catches HTTP 404 and returns `{ success: false, status: 404, message: "Contact deletion is available through the chat interface. Try: \"Remove John from my contacts\"" }`.
 - Non-404 errors (400, 401, 403, 500, network loss) reject with the underlying Axios error and are not converted into fallback success envelopes.
+
+The contacts route passes an `AbortSignal` through the contacts read and aborts it on unmount or authentication-state replacement. Expected cancellation does not populate the contacts error state; no backend contract change is required.
+
+Contact list and mutation success envelopes are runtime-validated before returning to callers. Required fields and token/memo enum values must match the documented `Contact` shape; unknown fields remain allowed. A malformed success envelope rejects rather than being treated as an empty contact list or a successful mutation. The existing 404 compatibility fallbacks are unchanged.
 
 | Endpoint | Request example | Success response example | UI surface / behavior |
 | --- | --- | --- | --- |
@@ -618,3 +681,9 @@ For every `localStorage` key the client reads and parses:
 ### Backend integration note
 
 These recovery paths are entirely client-side and require no backend changes. The backend is not notified when a key is cleared. On the next successful login or registration the keys are rewritten with fresh values.
+
+### Offline replay idempotency
+
+Messages persisted in `messageQueue` are replayed after a reconnect. `POST /query` accepts a `clientRequestId` field, and replay uses a stable key derived from the queued row's id (`replay_<queue entry id>`) via `src/utils/offlineReplayIdempotency.ts`. Retrying the same queued row therefore sends the same id, allowing the backend to deduplicate instead of producing a second agent answer. `src/services/__tests__/agentIdempotencyContract.test.ts` verifies the field is present in the request body and stable across repeated deliveries.
+
+**Backend contract limitation.** The client can only *offer* a stable idempotency key. Duplicate-free replay is guaranteed only if the backend actually deduplicates `clientRequestId` for `POST /query`. Until that behaviour is confirmed, the client does not claim a duplicate-free replay: it surfaces `OFFLINE_REPLAY_DEDUP_NOTICE`, which explains that replies may appear twice when the backend does not honour the key. No silent duplication is presented as success.
