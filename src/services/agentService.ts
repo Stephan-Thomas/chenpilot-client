@@ -1,11 +1,18 @@
-import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios';
+import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
 import {
   logger,
   generateCorrelationId,
   hashValue,
   summarizeContent,
   isContentLoggingEnabled,
+  CORRELATION_ID_HEADER,
+  correlationIdForError,
+  extractCorrelationId,
 } from "../utils/logger";
+import {
+  assertNotAborted,
+  isCancellationError,
+} from "../utils/agentCancellation";
 import {
   AgentQueryRequest,
   AgentQueryResponse,
@@ -35,10 +42,6 @@ export interface AgentStreamOptions {
   /** Aborting cancels the request and stops further `onDelta` calls. */
   signal?: AbortSignal;
 }
-
-const isAbortError = (error: unknown): boolean =>
-  (error as { name?: string } | null)?.name === 'AbortError' ||
-  (error as { name?: string } | null)?.name === 'CanceledError';
 
 import { parseAgentEnvelope, protocolErrorResult } from './agentEnvelope';
 
@@ -439,6 +442,9 @@ class AgentService {
       });
       
       this.isConnected = true;
+    } catch {
+      this.isConnected = false;
+    }
     const timestamp = () => new Date().toISOString();
     const finish = (result: AgentHealthCheck): AgentHealthCheck => {
       this.isConnected = result.status !== 'unhealthy';
@@ -606,6 +612,8 @@ class AgentService {
    * ```
    */
   async queryAgent(request: AgentQueryRequest, options?: { signal?: AbortSignal }): Promise<AgentQueryResponse> {
+    // A caller that cancelled before dispatch must not trigger any client work (#543).
+    assertNotAborted(options?.signal);
     // The correlation id doubles as the client request id the backend can report status for (#274).
     const correlationId = request.clientRequestId ?? generateCorrelationId('agent_query');
     const stateChanging = isStateChangingQuery(request.query);
@@ -620,8 +628,14 @@ class AgentService {
       const response = await this.api.post(
         '/query',
         { ...request, clientRequestId: correlationId },
-        { signal: options?.signal }
+        {
+          signal: options?.signal,
+          headers: { [CORRELATION_ID_HEADER]: correlationId },
+        }
       );
+
+      // Do not turn a response that arrived after cancellation into a success.
+      assertNotAborted(options?.signal);
 
       logger.debug(
         '[AgentService] Query response:',
@@ -636,10 +650,30 @@ class AgentService {
       const parsed = parseAgentEnvelope(response.data);
       if (!parsed.ok) {
         logger.error('[AgentService] Malformed /query response:', { correlationId, reason: parsed.reason });
-        return { result: { ...protocolErrorResult(parsed.reason), requestId: correlationId, stateChanging } };
+        return {
+          result: {
+            ...protocolErrorResult(parsed.reason),
+            requestId: correlationId,
+            diagnostics: { correlationId },
+            stateChanging,
+          },
+        };
       }
-      return { result: { ...parsed.result, requestId: correlationId, stateChanging } };
+      const propagatedCorrelationId =
+        extractCorrelationId(response.headers) ??
+        extractCorrelationId(response.config?.headers) ??
+        correlationId;
+      return {
+        result: {
+          ...parsed.result,
+          requestId: propagatedCorrelationId,
+          diagnostics: { correlationId: propagatedCorrelationId },
+          stateChanging,
+        },
+      };
     } catch (error: unknown) {
+      const propagatedCorrelationId =
+        correlationIdForError(error) ?? correlationId;
       const axiosError = error as {
         code?: string;
         name?: string;
@@ -647,16 +681,12 @@ class AgentService {
         response?: { data?: { message?: string } };
       };
       // A user-cancelled request (Stop button / navigation) propagates as an abort, not a failure
-      if (
-        axiosError.code === 'ERR_CANCELED' ||
-        axiosError.name === 'CanceledError' ||
-        axiosError.name === 'AbortError'
-      ) {
+      if (isCancellationError(error) || options?.signal?.aborted) {
         throw error;
       }
 
       logger.error('[AgentService] Query failed:', {
-        correlationId,
+        correlationId: propagatedCorrelationId,
         durationMs: Date.now() - startedAt,
         ...describeAgentError(error),
       });
@@ -672,7 +702,8 @@ class AgentService {
           data: agentErrorMessage(errorKind, stateChanging),
           error: errorMsg,
           errorKind,
-          requestId: correlationId,
+          requestId: propagatedCorrelationId,
+          diagnostics: { correlationId: propagatedCorrelationId },
           stateChanging,
           // No HTTP response means the message never reached the service (#266)
           delivered: Boolean((error as { response?: unknown })?.response)
@@ -723,10 +754,12 @@ class AgentService {
     } catch (error) {
       if (error instanceof StreamingUnsupportedError) {
         this.streamingSupported = false;
+        // A cancelled caller must never be silently replayed through the fallback.
+        assertNotAborted(options.signal);
         logger.debug('[AgentService] Streaming unsupported, falling back to /query');
         return this.queryAgent(request, { signal: options.signal });
       }
-      if (isAbortError(error) || options.signal?.aborted) {
+      if (isCancellationError(error) || options.signal?.aborted) {
         throw error;
       }
       logger.error('[AgentService] Stream failed:', describeAgentError(error));
@@ -780,14 +813,13 @@ class AgentService {
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (signal?.aborted) {
-          throw new DOMException('The operation was aborted.', 'AbortError');
-        }
+        assertNotAborted(signal);
         const chunk = done ? decoder.decode() : decoder.decode(value, { stream: true });
         for (const message of parser.push(done ? `${chunk}\n\n` : chunk)) {
           const event = toStreamEvent(message);
           if (!event) continue;
           if (event.type === 'delta') {
+            assertNotAborted(signal);
             if (text.apply(event)) onDelta?.(text.value);
           } else if (event.type === 'final') {
             return { result: event.result };
