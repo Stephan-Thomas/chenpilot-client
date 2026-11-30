@@ -1,4 +1,11 @@
-import { AxiosInstance, AxiosRequestConfig } from 'axios';
+import axios, { AxiosInstance, AxiosRequestConfig } from "axios";
+import {
+  correlationIdForError,
+  extractCorrelationId,
+  generateCorrelationId,
+  logger,
+  setCorrelationIdHeader,
+} from "../utils/logger";
 import {
   RegisterRequest,
   LoginRequest,
@@ -30,24 +37,193 @@ import {
   MfaVerifyData,
   PaymentSubmissionResult,
   PaymentStatusResult,
-} from '@/types';
-import type { AgentStatus } from '@/types/agent';
-import type { MissedEventsPage } from './socketManager';
+} from "@/types";
+import agentService, {
+  classifyAgentError,
+  isStateChangingQuery,
+  agentErrorMessage,
+} from "./agentService";
+import type { AgentStatus } from "@/types/agent";
+import { parseAgentEnvelope, protocolErrorResult } from "./agentEnvelope";
+import { tokenRefreshService } from "./tokenRefreshService";
+import type { MissedEventsPage } from "./socketManager";
+import { clearUserScopedStorage } from "./storageInventory";
 import {
-  ApiClient,
-  apiClient,
-  MinimalStore,
-  AuthApi,
-  WalletApi,
-  ChatApi,
-  ContactsApi,
-  LiquidityApi,
-  AuditApi,
-  Trustline,
-  AddTrustlineRequest,
-} from './api/index';
+  isRetryableError,
+  computeBackoffMs,
+  sleep,
+  incrementRetryCount,
+  retryLabel,
+} from "@/utils/retryUtils";
+import { horizonFetch } from "@/utils/horizonFetch";
+import { buildPaymentIdempotencyKey } from "@/utils/paymentIdempotency";
+import type { NotificationPreferences } from "@/types/notificationPreferences";
+import {
+  PaymentOutcomeUnknownError,
+  isPaymentOutcomeUnknown,
+} from "@/utils/paymentOutcome";
+import {
+  apiResponseSchema,
+  autoFundingStatsResponseSchema,
+  balanceResponseSchema,
+  contactDeleteResponseSchema,
+  contactResponseEnvelopeSchema,
+  contactsResponseSchema,
+  fundedAccountBalanceResponseSchema,
+  loginResponseSchema,
+  parseBackendResponse,
+  reauthenticationResponseSchema,
+  registerResponseSchema,
+  refreshTokenResponseSchema,
+  transactionPageResponseSchema,
+  userResponseSchema,
+} from "@/utils/validation";
 
-export * from './api/index';
+/**
+ * Local trustline types keep this service independent of whether the
+ * application-wide @/types barrel exports these types.
+ */
+export interface Trustline {
+  assetCode: string;
+  assetIssuer: string;
+  balance: string;
+  limit: string;
+  assetType?: string;
+  buyingLiabilities?: string;
+  sellingLiabilities?: string;
+}
+
+export interface AddTrustlineRequest {
+  assetCode: string;
+  assetIssuer: string;
+  limit?: string;
+}
+
+const FRIENDTEST_URL = "https://friendbot.stellar.org";
+
+/**
+ * Narrowly-scoped single-flight guard for keyed asynchronous work.
+ *
+ * While a key is in flight, additional calls for the same key reuse the pending
+ * promise instead of issuing a duplicate request. The entry is released on both
+ * success and failure, so a failed attempt never blocks a later retry.
+ *
+ * The guard deliberately lives outside React state: two clicks dispatched in
+ * the same tick must be deduplicated even though no re-render has happened yet,
+ * and `finally`-style cleanup cannot be skipped by an unmount.
+ */
+export class SingleFlight {
+  private inFlight = new Map<string, Promise<unknown>>();
+
+  isInFlight(key: string): boolean {
+    return this.inFlight.has(key);
+  }
+
+  run<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const pending = this.inFlight.get(key) as Promise<T> | undefined;
+    if (pending) {
+      return pending;
+    }
+
+    const promise = Promise.resolve().then(task);
+    this.inFlight.set(key, promise);
+    const release = () => {
+      if (this.inFlight.get(key) === promise) {
+        this.inFlight.delete(key);
+      }
+    };
+    promise.then(release, release);
+
+    return promise;
+  }
+}
+
+export const singleFlight = new SingleFlight();
+
+export interface FundingResult {
+  success: boolean;
+  message: string;
+  txHash?: string;
+}
+
+export const requestAccountFunding = async (
+  publicKey: string,
+  requiredAmount: number,
+  currentBalance: number,
+  isTestnet: boolean,
+): Promise<FundingResult> => {
+  if (currentBalance >= requiredAmount) {
+    return {
+      success: true,
+      message: `Account is already sufficiently funded (${currentBalance} XLM >= required ${requiredAmount} XLM).`,
+    };
+  }
+
+  try {
+    const response = await axios.post("/api/fund", {
+      publicKey,
+      requiredAmount,
+    });
+
+    return {
+      success: true,
+      message: "Account funded successfully via backend service.",
+      txHash: response.data.txHash,
+    };
+  } catch (backendError: unknown) {
+    if (isTestnet) {
+      try {
+        const friendbotResponse = await axios.get(
+          `${FRIENDTEST_URL}/?addr=${encodeURIComponent(publicKey)}`,
+        );
+
+        return {
+          success: true,
+          message:
+            "Account funded successfully via Stellar Testnet Friendbot fallback.",
+          txHash: friendbotResponse.data.hash,
+        };
+      } catch {
+        throw new Error(
+          `Funding failed: Backend service unavailable and Friendbot fallback failed. Required: ${requiredAmount} XLM, Current: ${currentBalance} XLM.`,
+        );
+      }
+    }
+
+    const statusCode = axios.isAxiosError(backendError)
+      ? backendError.response?.status
+      : undefined;
+
+    if (statusCode === 429) {
+      throw new Error(
+        `Funding rate limit exceeded. Required: ${requiredAmount} XLM. Please try again later.`,
+      );
+    }
+
+    if (statusCode === 400) {
+      throw new Error(
+        `Invalid funding request. Required balance: ${requiredAmount} XLM, Current: ${currentBalance} XLM.`,
+      );
+    }
+
+    throw new Error(
+      `Failed to fund account. Required: ${requiredAmount} XLM, Current: ${currentBalance} XLM. Please check your network connection.`,
+    );
+  }
+};
+
+// Lazy store reference prevents a circular dependency between the store,
+// authentication slice, and API service.
+
+type MinimalStore = {
+  dispatch: (action: { type: string; payload?: unknown }) => void;
+};
+
+let _store: MinimalStore | null = null;
+
+interface PaymentRequestConfig extends AxiosRequestConfig {
+  paymentOperation?: boolean;
+}
 
 /**
  * Main API service handling HTTP requests, authentication state,
@@ -104,19 +280,100 @@ export class ApiService {
   // Authentication endpoints
 
   async register(data: RegisterRequest): Promise<RegisterResponse> {
-    return this.auth.register(data);
+    if (!data || typeof data !== "object") {
+      throw new Error("Invalid registration data");
+    }
+
+    if (!data.email || typeof data.email !== "string") {
+      throw new Error("Email is required and must be a string");
+    }
+
+    if (!data.password || typeof data.password !== "string") {
+      throw new Error("Password is required and must be a string");
+    }
+
+    if (data.name && typeof data.name !== "string") {
+      throw new Error("Name must be a string if provided");
+    }
+
+    const response = await this.api.post<RegisterResponse>(
+      "/auth/register",
+      data,
+    );
+
+    const registrationData = parseBackendResponse(
+      "POST /auth/register",
+      registerResponseSchema,
+      response.data,
+    );
+
+    if (registrationData.data.token) {
+      this.setToken(registrationData.data.token);
+    }
+
+    return registrationData;
   }
 
   async reauthenticate(email: string, password: string): Promise<void> {
-    return this.auth.reauthenticate(email, password);
+    const response = await axios.post<LoginResponse>(
+      this.api.getUri({ url: "/auth/login" }),
+      { email, password },
+      { headers: { "Content-Type": "application/json" } },
+    );
+
+    parseBackendResponse(
+      "POST /auth/login (reauthentication)",
+      reauthenticationResponseSchema,
+      response.data,
+    );
   }
 
   async login(data: LoginRequest): Promise<LoginResponse> {
-    return this.auth.login(data);
+    if (!data || typeof data !== "object") {
+      throw new Error("Invalid login data");
+    }
+
+    if (!data.email || typeof data.email !== "string") {
+      throw new Error("Email is required and must be a string");
+    }
+
+    if (!data.password || typeof data.password !== "string") {
+      throw new Error("Password is required and must be a string");
+    }
+
+    const response = await this.api.post<LoginResponse>(
+      "/auth/login",
+      data,
+    );
+    const loginData = parseBackendResponse(
+      "POST /auth/login",
+      loginResponseSchema,
+      response.data,
+    );
+
+    if (loginData.data.token) {
+      this.setToken(loginData.data.token);
+    }
+
+    return loginData;
   }
 
   async googleAuth(token: string): Promise<LoginResponse> {
-    return this.auth.googleAuth(token);
+    const response = await this.api.post<LoginResponse>(
+      "/auth/google-auth",
+      { token },
+    );
+    const loginData = parseBackendResponse(
+      "POST /auth/google-auth",
+      loginResponseSchema,
+      response.data,
+    );
+
+    if (loginData.data.token) {
+      this.setToken(loginData.data.token);
+    }
+
+    return loginData;
   }
 
   async verifyEmail(
@@ -153,21 +410,61 @@ export class ApiService {
   }
 
   async refreshToken(): Promise<{ token: string }> {
-    return this.auth.refreshToken();
+    const response = await axios.post<unknown>(
+      `${this.api.defaults.baseURL}/auth/refresh`,
+      {},
+      {
+        headers: { "Content-Type": "application/json" },
+        withCredentials: true,
+      },
+    );
+
+    const refreshed = parseBackendResponse(
+      "POST /auth/refresh",
+      refreshTokenResponseSchema,
+      response.data,
+    );
+    this.setToken(refreshed.token);
+    return refreshed;
   }
 
   async getMe(): Promise<ApiResponse<User>> {
-    return this.auth.getMe();
+    const response = await this.api.get<ApiResponse<User>>(
+      "/auth/me",
+    );
+
+    return parseBackendResponse(
+      "GET /auth/me",
+      apiResponseSchema(userResponseSchema),
+      response.data,
+    );
   }
 
   async getProfile(): Promise<ApiResponse<User>> {
-    return this.auth.getProfile();
+    const response = await this.api.get<ApiResponse<User>>(
+      "/auth/profile",
+    );
+
+    return parseBackendResponse(
+      "GET /auth/profile",
+      apiResponseSchema(userResponseSchema),
+      response.data,
+    );
   }
 
   async updateProfile(
     data: Partial<User>,
   ): Promise<ApiResponse<User>> {
-    return this.auth.updateProfile(data);
+    const response = await this.api.put<ApiResponse<User>>(
+      "/auth/profile",
+      data,
+    );
+
+    return parseBackendResponse(
+      "PUT /auth/profile",
+      apiResponseSchema(userResponseSchema),
+      response.data,
+    );
   }
 
   async getSignInActivity(limit = 20): Promise<SignInActivityPage> {
@@ -184,6 +481,45 @@ export class ApiService {
 
   async stepUpReauthenticate(password: string): Promise<{ authenticatedAt: string; expiresAt: string }> {
     return this.auth.stepUpReauthenticate(password);
+  }
+
+  /**
+   * Saved notification preferences for the current user (#301).
+   * Proposed contract: `GET /users/me/notification-preferences` →
+   * `{ "transactions": boolean, "chat": boolean }`.
+   *
+   * @throws {AxiosError} 404/501 when the backend does not support preferences yet.
+   */
+  async getNotificationPreferences(): Promise<NotificationPreferences> {
+    const response = await this.api.get<NotificationPreferences>("/users/me/notification-preferences");
+    return response.data;
+  }
+
+  /**
+   * Save notification preferences (#301). Proposed: `PUT /users/me/notification-preferences`
+   * with the full object; responds with the saved object.
+   */
+  async updateNotificationPreferences(preferences: NotificationPreferences): Promise<NotificationPreferences> {
+    const response = await this.api.put<NotificationPreferences>("/users/me/notification-preferences", preferences);
+    return response.data;
+  }
+
+  /**
+   * Translate a message on demand (#83).
+   * Proposed contract: `POST /translate` `{ text, targetLanguage }` →
+   * `{ translatedText, detectedLanguage? }`.
+   *
+   * @throws {AxiosError} When the request fails; 404/501 means translation is not supported.
+   */
+  async translateText(
+    text: string,
+    targetLanguage: string,
+  ): Promise<{ translatedText: string; detectedLanguage?: string }> {
+    const response = await this.api.post<{ translatedText: string; detectedLanguage?: string }>(
+      "/translate",
+      { text, targetLanguage },
+    );
+    return response.data;
   }
 
   async changePassword(
@@ -225,7 +561,15 @@ export class ApiService {
   }
 
   async getBalance(): Promise<BalanceResponse> {
-    return this.wallet.getBalance();
+    const response = await this.api.get<BalanceResponse>(
+      "/auth/starknet/balance",
+    );
+
+    return parseBackendResponse(
+      "GET /auth/starknet/balance",
+      balanceResponseSchema,
+      response.data,
+    );
   }
 
   async getAccountStatus(): Promise<
@@ -252,13 +596,29 @@ export class ApiService {
       averageAmount: string;
     }>
   > {
-    return this.wallet.getAutoFundingStats();
+    const response = await this.api.get<unknown>(
+      "/auth/funding/auto-funding-stats",
+    );
+
+    return parseBackendResponse(
+      "GET /auth/funding/auto-funding-stats",
+      autoFundingStatsResponseSchema,
+      response.data,
+    );
   }
 
   async getFundedAccountBalance(): Promise<
     ApiResponse<{ balance: string; hasBalance: boolean }>
   > {
-    return this.wallet.getFundedAccountBalance();
+    const response = await this.api.get<
+      ApiResponse<{ balance: string; hasBalance: boolean }>
+    >("/auth/funding/funded-account-balance");
+
+    return parseBackendResponse(
+      "GET /auth/funding/funded-account-balance",
+      fundedAccountBalanceResponseSchema,
+      response.data,
+    );
   }
 
   async batchFund(
@@ -276,6 +636,7 @@ export class ApiService {
     userId: string,
     page = 1,
     limit = 10,
+    signal?: AbortSignal,
   ): Promise<
     ApiResponse<{
       transactions: StellarTransaction[];
@@ -284,7 +645,63 @@ export class ApiService {
       limit: number;
     }>
   > {
-    return this.wallet.getAccountTransactions(userId, page, limit);
+    try {
+      const requestConfig: AxiosRequestConfig = {
+        params: { userId, page, limit },
+      };
+      if (signal) {
+        requestConfig.signal = signal;
+      }
+
+      const response = await this.api.get<
+        ApiResponse<{
+          transactions: StellarTransaction[];
+          total: number;
+          page: number;
+          limit: number;
+        }>
+      >("/account/transactions", requestConfig);
+
+      return parseBackendResponse(
+        "GET /account/transactions",
+        transactionPageResponseSchema,
+        response.data,
+      );
+    } catch (error: unknown) {
+      // Try the alternative route used by older backend implementations
+      // only when the primary route is not found.
+      if (
+        !axios.isAxiosError(error) ||
+        error.response?.status !== 404
+      ) {
+        throw error;
+      }
+
+      const fallbackConfig: AxiosRequestConfig = {
+        params: { page, limit },
+      };
+      if (signal) {
+        fallbackConfig.signal = signal;
+      }
+
+      const response = await this.api.get<
+        ApiResponse<{
+          transactions: StellarTransaction[];
+          total: number;
+          page: number;
+          limit: number;
+        }>
+      >(
+        `/account/${encodeURIComponent(userId)}/transactions`,
+        fallbackConfig,
+      );
+
+      return parseBackendResponse(
+        "GET /account/{userId}/transactions",
+        transactionPageResponseSchema,
+        response.data,
+      );
+    }
   }
 
   async sendPayment(
@@ -315,38 +732,156 @@ export class ApiService {
     return this.wallet.getPaymentStatus(idempotencyKey);
   }
 
-  async fetchAccountTrustlines(
-    publicKey: string,
-  ): Promise<Trustline[]> {
-    return this.wallet.fetchAccountTrustlines(publicKey);
+  // Contact management
+
+  async getContacts(signal?: AbortSignal): Promise<ApiResponse<Contact[]>> {
+    try {
+      const response = signal
+        ? await this.api.get<ApiResponse<Contact[]>>("/contacts", { signal })
+        : await this.api.get<ApiResponse<Contact[]>>("/contacts");
+
+      return parseBackendResponse(
+        "GET /contacts",
+        contactsResponseSchema,
+        response.data,
+      );
+    } catch (error: unknown) {
+      if (
+        axios.isAxiosError(error) &&
+        error.response?.status === 404
+      ) {
+        return {
+          success: true,
+          data: [],
+          message:
+            "Contact management is available through the chat interface",
+        };
+      }
+
+      throw error;
+    }
   }
 
-  async addTrustline(
-    publicKey: string,
-    data: AddTrustlineRequest,
-  ): Promise<ApiResponse<Trustline> | unknown> {
-    return this.wallet.addTrustline(publicKey, data);
+  async createContact(
+    data: CreateContactRequest,
+  ): Promise<ApiResponse<Contact>> {
+    try {
+      const response = await this.api.post<ApiResponse<Contact>>(
+        "/contacts",
+        data,
+      );
+
+      return parseBackendResponse(
+        "POST /contacts",
+        contactResponseEnvelopeSchema,
+        response.data,
+      );
+    } catch (error: unknown) {
+      if (
+        axios.isAxiosError(error) &&
+        error.response?.status === 404
+      ) {
+        return {
+          success: false,
+          status: 404,
+          message:
+            'Contact creation is available through the chat interface. Try: "Add John as a contact with address 0x123..."',
+        };
+      }
+
+      throw error;
+    }
   }
 
-  async removeTrustline(
-    publicKey: string,
-    assetCode: string,
-    assetIssuer: string,
-  ): Promise<ApiResponse<void> | unknown> {
-    return this.wallet.removeTrustline(publicKey, assetCode, assetIssuer);
+  async updateContact(
+    id: string,
+    data: UpdateContactRequest,
+  ): Promise<ApiResponse<Contact>> {
+    try {
+      const response = await this.api.put<ApiResponse<Contact>>(
+        `/contacts/${encodeURIComponent(id)}`,
+        data,
+      );
+
+      return parseBackendResponse(
+        "PUT /contacts/{id}",
+        contactResponseEnvelopeSchema,
+        response.data,
+      );
+    } catch (error: unknown) {
+      if (
+        axios.isAxiosError(error) &&
+        error.response?.status === 404
+      ) {
+        return {
+          success: false,
+          status: 404,
+          message:
+            "Contact updates are available through the chat interface",
+        };
+      }
+
+      throw error;
+    }
   }
 
-  // Chat & Agent endpoints
+  async deleteContact(
+    id: string,
+  ): Promise<ApiResponse<{ message: string }>> {
+    try {
+      const response = await this.api.delete<
+        ApiResponse<{ message: string }>
+      >(`/contacts/${encodeURIComponent(id)}`);
 
-  async getMissedChatEvents(afterCursor: string, limit = 100): Promise<MissedEventsPage> {
-    return this.chat.getMissedChatEvents(afterCursor, limit);
+      return parseBackendResponse(
+        "DELETE /contacts/{id}",
+        contactDeleteResponseSchema,
+        response.data,
+      );
+    } catch (error: unknown) {
+      if (
+        axios.isAxiosError(error) &&
+        error.response?.status === 404
+      ) {
+        return {
+          success: false,
+          status: 404,
+          message:
+            'Contact deletion is available through the chat interface. Try: "Remove John from my contacts"',
+        };
+      }
+
+      throw error;
+    }
   }
 
-  async queryAgent(data: AgentQueryRequest): Promise<AgentQueryResponse>;
-  async queryAgent(
-    data: AgentQueryRequest,
-    options?: { onDelta?: (text: string) => void; signal?: AbortSignal },
-  ): Promise<AgentQueryResponse>;
+  // Payment endpoints
+
+  /**
+   * Submit a payment to the backend. The backend is expected to create and
+   * broadcast the Stellar transaction and return the confirmed result.
+   *
+   * The client must NOT treat a successful response here as the only
+   * authorisation gate — the backend enforces its own authorisation and
+   * balance checks independently.
+   *
+   * @param data - Validated and sanitized `SendPaymentRequest` payload.
+   * @returns Promise resolving to `ApiResponse` containing the transaction hash
+   *          and the ledger-confirmed status of the payment.
+   * @throws {AxiosError} Throws for network or server errors.
+   *
+   * @see docs/API_CONTRACT.md — "Payment Endpoint" section.
+   */
+  async sendPayment(
+    data: SendPaymentRequest,
+  ): Promise<ApiResponse<{ transactionHash: string; status: 'success' | 'failed' }>> {
+    const response = await this.api.post<
+      ApiResponse<{ transactionHash: string; status: 'success' | 'failed' }>
+    >('/payments/send', data);
+    return response.data;
+  }
+
+  // Agent query
   async queryAgent(
     data: AgentQueryRequest,
     options?: { onDelta?: (text: string) => void; signal?: AbortSignal },
