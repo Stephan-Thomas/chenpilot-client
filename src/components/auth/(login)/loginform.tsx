@@ -25,10 +25,10 @@ interface LoginFormData {
 export default function LoginForm() {
   const router = useRouter();
   const dispatch = useAppDispatch();
-  const { isLoading } = useAppSelector((state) => state.auth);
+  const { isLoading, error } = useAppSelector((state) => state.auth);
   const [showPassword, setShowPassword] = useState(false);
   // Translated workflow strings (#292)
-  const { t, tv } = useT();
+  const { t, tv, language } = useT();
   const [announcement, setAnnouncement] = useState<Announcement | null>(null);
 
   const {
@@ -58,7 +58,7 @@ export default function LoginForm() {
       // account exists (#258). The email is kept. Terminal failures (wrong credentials,
       // validation) clear and refocus the password; transient ones (network, 5xx) keep it so
       // the user can just resubmit (#253).
-      const message = authService.normalizeLoginError(error);
+      const message = tv(authService.normalizeLoginError(error, language));
       toast.error(message, SILENT_TOAST);
       setAnnouncement({ text: message, tone: "assertive" });
       if (isTerminalAuthError(error)) {
@@ -169,6 +169,10 @@ export default function LoginForm() {
             {t("auth.forgotPassword")}
           </Link>
         </div>
+
+        {error && (
+          <p className="mt-2 text-xs text-red-400 font-light">{error}</p>
+        )}
 
         <Button
           type="submit"

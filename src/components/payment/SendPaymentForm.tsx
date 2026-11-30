@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { sendPaymentSchema, validateSendPayment, sanitizePaymentInput } from '@/utils/validation';
+import { sendPaymentSchema, validateSendPayment, sanitizePaymentInput, getPaymentFailureMessage } from '@/utils/validation';
 import { SendPaymentRequest, ContactSelection } from '@/types';
 import { TOKEN_TYPES } from '@/constants';
 import { Card } from '@/components/ui/Card';
@@ -14,11 +14,8 @@ import {
   Send,
   User,
   X,
-  ChevronDown,
   Loader2,
   AlertTriangle,
-  CheckCircle,
-  AlertCircle,
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import toast from 'react-hot-toast';
@@ -42,7 +39,6 @@ const normalizeAddress = (address?: string) => address?.trim().toLowerCase() ?? 
 export const SendPaymentForm: React.FC<SendPaymentFormProps> = ({
   onSubmit,
   contacts,
-  isOnline,
   isLoading = false,
   defaultTokenType = 'XLM',
 }) => {
@@ -154,7 +150,7 @@ export const SendPaymentForm: React.FC<SendPaymentFormProps> = ({
     // acknowledging.  This is a UX safeguard only — the backend is the
     // authoritative check.
     if (isSelfTransfer && !selfTransferAcknowledged) {
-      toast.error('Please read and acknowledge the self-transfer warning before sending.');
+      toast.error(tv('Please read and acknowledge the self-transfer warning before sending.'));
       return;
     }
 
@@ -171,10 +167,10 @@ export const SendPaymentForm: React.FC<SendPaymentFormProps> = ({
       }
       
       // Validate again (defensive programming)
-      const validation = validateSendPayment(sanitizedData);
+      const validation = validateSendPayment(sanitizedData, language);
       if (!validation.isValid) {
-        validation.errors.forEach((error) => toast.error(error, SILENT_TOAST));
-        setAnnouncement({ text: `Payment not sent: ${validation.errors[0] ?? 'invalid details'}`, tone: 'assertive' });
+        validation.errors.forEach((error) => toast.error(tv(error), SILENT_TOAST));
+        setAnnouncement({ text: `Payment not sent: ${tv(validation.errors[0]) ?? 'invalid details'}`, tone: 'assertive' });
         return;
       }
       
@@ -188,24 +184,13 @@ export const SendPaymentForm: React.FC<SendPaymentFormProps> = ({
       setSelfTransferAcknowledged(false);
     } catch (error: unknown) {
       console.error('Payment submission error:', error);
-      const message = (error as { message?: string })?.message || 'Failed to send payment';
+      const rawMessage = getPaymentFailureMessage(error, language);
+      const message = tv(rawMessage);
       toast.error(message, SILENT_TOAST);
       setAnnouncement({ text: `Payment failed: ${message}`, tone: 'assertive' });
     } finally {
       setIsSubmitting(false);
     }
-  };
-
-  const getContactDisplayName = () => {
-    if (selectedContact) {
-      return (
-        <div className="flex items-center space-x-2">
-          <User className="h-4 w-4 text-blue-400" />
-          <span className="text-blue-400">{selectedContact.name}</span>
-        </div>
-      );
-    }
-    return 'Select from contacts';
   };
 
   return (
@@ -332,7 +317,7 @@ export const SendPaymentForm: React.FC<SendPaymentFormProps> = ({
             <label htmlFor="send-amount" className="block text-sm font-medium text-gray-300 mb-2">
               {t("payment.amount")}
             </label>
-            <div className="flex space-x-2">
+            <div className="form-row-wrap">
               <Input
                 id="send-amount"
                 {...register('amount')}
