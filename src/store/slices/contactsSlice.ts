@@ -89,6 +89,19 @@ export const createContact = createAsyncThunk(
       const normalized = normalizeApiError(error, 'Failed to create contact');
       return rejectWithValue(normalized.message);
     }
+
+    // Mock create contact
+    const mockContact: Contact = {
+      id: `mock_${Date.now()}`,
+      name: contactData.name,
+      address: contactData.address,
+      tokenType: contactData.tokenType,
+      note: contactData.note?.trim() || undefined,
+      labels: contactData.labels ?? [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    return mockContact;
   }
 );
 
@@ -105,6 +118,21 @@ export const updateContact = createAsyncThunk(
       const normalized = normalizeApiError(error, 'Failed to update contact');
       return rejectWithValue({ id, message: normalized.message });
     }
+    const normalized: UpdateContactRequest = data.address
+      ? { ...data, address: normalizeContactAddress(data.address) }
+      : data;
+    // Mock update contact
+    const mockContact: Contact = {
+      id,
+      name: data.name || 'Updated Contact',
+      address: data.address || '0xupdatedaddress',
+      tokenType: data.tokenType || 'STRK',
+      note: data.note?.trim() || undefined,
+      labels: data.labels ?? [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    return mockContact;
   }
 );
 
