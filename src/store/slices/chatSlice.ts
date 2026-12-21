@@ -108,6 +108,41 @@ const persistCurrentHistory = (state: ChatState) => {
   }
 };
 
+const persistFeedbackMessages = (state: ChatState, conversationId: string, messages: ChatMessage[]) => {
+  const savedMessages = [...messages];
+  state.chatHistory[conversationId] = savedMessages;
+  const conversation = state.conversations.find((item) => item.id === conversationId);
+  if (conversation) conversation.messages = savedMessages;
+  if (state.currentConversation?.id === conversationId) {
+    state.currentConversation.messages = savedMessages;
+  }
+
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem("chat_history", JSON.stringify(state.chatHistory));
+    const rawConversations = JSON.parse(localStorage.getItem("conversations") || "[]");
+    if (Array.isArray(rawConversations)) {
+      const conversations = rawConversations.map((item: Conversation) =>
+        item.id === conversationId ? { ...item, messages: savedMessages } : item,
+      );
+      if (!conversations.some((item: Conversation) => item.id === conversationId)) {
+        const stateConversation = state.conversations.find((item) => item.id === conversationId);
+        if (stateConversation) conversations.unshift({ ...stateConversation, messages: savedMessages });
+      }
+      localStorage.setItem("conversations", JSON.stringify(conversations));
+    }
+  } catch {
+    // Keep the in-memory feedback state usable when local storage is unavailable.
+  }
+};
+
+const updateMessageFeedback = (message: ChatMessage, feedback: MessageFeedback | null) => {
+  const metadata = { ...message.metadata };
+  if (feedback) metadata.feedback = feedback;
+  else delete metadata.feedback;
+  message.metadata = metadata;
+};
+
 export const generateConversationTitle = (content: unknown): string => {
   if (typeof content !== "string") return DEFAULT_CONVERSATION_TITLE;
 
@@ -833,18 +868,27 @@ const chatSlice = createSlice({
     },
     setMessageFeedback: (
       state,
-      action: PayloadAction<{ messageId: string; feedback: MessageFeedback | null }>,
+      action: PayloadAction<{
+        messageId: string;
+        feedback: MessageFeedback | null;
+        conversationId?: string;
+      }>,
     ) => {
+      const conversationId = action.payload.conversationId ?? state.currentConversation?.id;
+      if (conversationId && conversationId !== state.currentConversation?.id) {
+        const conversation = state.conversations.find((item) => item.id === conversationId);
+        const messages = state.chatHistory[conversationId] ?? conversation?.messages ?? [];
+        const message = messages.find((item) => item.id === action.payload.messageId);
+        if (!message) return;
+        updateMessageFeedback(message, action.payload.feedback);
+        persistFeedbackMessages(state, conversationId, messages);
+        return;
+      }
+
       const message = state.messages.find((item) => item.id === action.payload.messageId);
       if (!message) return;
-
-      const metadata = { ...message.metadata };
-      if (action.payload.feedback) {
-        metadata.feedback = action.payload.feedback;
-      } else {
-        delete metadata.feedback;
-      }
-      message.metadata = metadata;
+      updateMessageFeedback(message, action.payload.feedback);
+      if (conversationId) persistFeedbackMessages(state, conversationId, state.messages);
     },
     removeMessage: (state, action: PayloadAction<string>) => {
       state.messages = state.messages.filter(

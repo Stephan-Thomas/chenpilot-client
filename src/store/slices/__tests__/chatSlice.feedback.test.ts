@@ -2,6 +2,8 @@ import { describe, expect, it, beforeEach } from "vitest";
 import chatReducer, {
   loadConversationsLocally,
   saveConversationLocally,
+  setConversations,
+  setCurrentConversation,
   setMessageFeedback,
   setMessages,
 } from "../chatSlice";
@@ -64,5 +66,40 @@ describe("chat feedback", () => {
     expect(restored.conversations[0].messages?.[0].metadata?.feedback).toEqual(
       feedback,
     );
+  });
+
+  it("persists active feedback updates without requiring a separate conversation save", () => {
+    let state = chatReducer(undefined, setConversations([conversation]));
+    state = chatReducer(state, setCurrentConversation(conversation));
+    state = chatReducer(state, setMessages([answer]));
+    state = chatReducer(
+      state,
+      setMessageFeedback({ messageId: "answer-1", feedback }),
+    );
+
+    const storedHistory = JSON.parse(localStorage.getItem("chat_history") || "{}");
+    const storedConversations = JSON.parse(localStorage.getItem("conversations") || "[]");
+    expect(storedHistory[conversation.id][0].metadata.feedback).toEqual(feedback);
+    expect(storedConversations[0].messages[0].metadata.feedback).toEqual(feedback);
+  });
+
+  it("removes feedback from a saved conversation that is not currently open", () => {
+    const answerWithFeedback = {
+      ...answer,
+      metadata: { feedback },
+    };
+    const savedConversation = { ...conversation, messages: [answerWithFeedback] };
+    let state = chatReducer(undefined, setConversations([savedConversation]));
+    state = chatReducer(
+      state,
+      setMessageFeedback({
+        conversationId: conversation.id,
+        messageId: "answer-1",
+        feedback: null,
+      }),
+    );
+
+    expect(state.conversations[0].messages?.[0].metadata?.feedback).toBeUndefined();
+    expect(JSON.parse(localStorage.getItem("conversations") || "[]")[0].messages[0].metadata.feedback).toBeUndefined();
   });
 });

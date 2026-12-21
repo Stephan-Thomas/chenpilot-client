@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { logger } from "../../utils/logger";
 import { ChatMessage } from "@/types";
 
@@ -83,9 +83,34 @@ export default function AgentMessage({
   const versionCount = getResponseVersions(message).length;
   const activeVersion = getActiveVersionIndex(message);
   const [copied, setCopied] = useState(false);
+  const [selectedText, setSelectedText] = useState("");
+  const [selectionCopied, setSelectionCopied] = useState(false);
+  const responseContentRef = useRef<HTMLDivElement>(null);
   const [showFeedbackComment, setShowFeedbackComment] = useState(false);
   const [feedbackComment, setFeedbackComment] = useState("");
   const dispatch = useAppDispatch();
+
+  useEffect(() => {
+    const updateSelection = () => {
+      const selection = window.getSelection();
+      const content = responseContentRef.current;
+      if (
+        !selection ||
+        selection.isCollapsed ||
+        !content?.contains(selection.anchorNode) ||
+        !content.contains(selection.focusNode)
+      ) {
+        setSelectedText("");
+        setSelectionCopied(false);
+        return;
+      }
+      setSelectedText(selection.toString());
+      setSelectionCopied(false);
+    };
+
+    document.addEventListener("selectionchange", updateSelection);
+    return () => document.removeEventListener("selectionchange", updateSelection);
+  }, []);
 
   const updateFeedback = (feedback: MessageFeedback | null) => {
     dispatch(setMessageFeedback({ messageId: message.id, feedback }));
@@ -364,9 +389,31 @@ export default function AgentMessage({
     }
   };
 
+  const handleCopySelection = async () => {
+    const selection = window.getSelection();
+    const content = responseContentRef.current;
+    if (
+      !selection ||
+      selection.isCollapsed ||
+      !content?.contains(selection.anchorNode) ||
+      !content.contains(selection.focusNode)
+    ) return;
+
+    const text = selection.toString();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setSelectionCopied(true);
+      onCopy?.(text);
+      setTimeout(() => setSelectionCopied(false), 2000);
+    } catch (error) {
+      console.error("Failed to copy selected text:", error);
+    }
+  };
+
   return (
     <div className="text-white text-start group relative">
-      <div className="prose prose-invert prose-lg max-w-none leading-relaxed pe-8">
+      <div ref={responseContentRef} className="prose prose-invert prose-lg max-w-none leading-relaxed pe-8">
         <AgentMarkdown>{renderContent()}</AgentMarkdown>
       </div>
 
@@ -408,6 +455,22 @@ export default function AgentMessage({
             <Copy aria-hidden="true" className="h-3.5 w-3.5" />
           )}
           <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+        <button
+          type="button"
+          onClick={handleCopySelection}
+          onMouseDown={(event) => event.preventDefault()}
+          disabled={!selectedText}
+          aria-label={selectionCopied ? "Selected text copied" : "Copy selected text"}
+          title="Copy selected text"
+          className="flex items-center space-x-1 text-xs text-gray-400 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {selectionCopied ? (
+            <Check aria-hidden="true" className="h-3.5 w-3.5" />
+          ) : (
+            <Copy aria-hidden="true" className="h-3.5 w-3.5" />
+          )}
+          <span>{selectionCopied ? "Selection copied" : "Copy selection"}</span>
         </button>
         {onToggleBookmark && (
           <button
