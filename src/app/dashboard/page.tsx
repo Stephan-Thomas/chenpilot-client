@@ -180,6 +180,7 @@ export default function DashboardPage() {
   const [error, setError] = useState<string | null>(null);
   const [testInput, setTestInput] = useState(DEFAULT_TEST_INPUT);
   const [variablesText, setVariablesText] = useState(DEFAULT_VARIABLES);
+  const [balanceRetrievedAt, setBalanceRetrievedAt] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -188,7 +189,7 @@ export default function DashboardPage() {
     }
     dispatch(loadUser());
     dispatch(getAccountStatus());
-    dispatch(getBalance());
+    dispatch(getBalance()).unwrap().then(() => setBalanceRetrievedAt(new Date().toISOString())).catch(() => setBalanceRetrievedAt(null));
     dispatch(getStellarNetworkStatus());
   }, [dispatch, isAuthenticated, router]);
 
@@ -305,6 +306,9 @@ export default function DashboardPage() {
                 <Wallet className="h-6 w-6 text-cyan-300" />
                 <span className="text-2xl font-semibold">{balance ? formatTokenAmount(balance.balance, 4, 'STRK') : '0.00 STRK'}</span>
               </div>
+              <p className="mt-3 text-xs text-gray-400">
+                Data source: ChenPilot account balance service · Retrieved: {balanceRetrievedAt ? new Date(balanceRetrievedAt).toLocaleString() : "Not yet retrieved"}
+              </p>
             </Card>
 
             <Card title="Stellar network" subtitle="Live network status">

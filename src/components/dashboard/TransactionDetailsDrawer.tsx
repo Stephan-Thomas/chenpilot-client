@@ -4,6 +4,11 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { ExternalLink, Share2, X } from "lucide-react";
 import toast from "react-hot-toast";
 import type { StellarTransaction, StellarOperation } from "@/types";
+import {
+  deleteTransactionAnnotation,
+  readTransactionAnnotation,
+  saveTransactionAnnotation,
+} from "@/utils/transactionAnnotations";
 import { getStellarNetwork } from "@/config/stellarNetwork";
 import { formatTransactionFee } from "@/utils/format";
 import { Button } from "@/components/ui/Button";
@@ -247,13 +252,20 @@ export default function TransactionDetailsDrawer({
 }: TransactionDetailsDrawerProps) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const [showReceiptOptions, setShowReceiptOptions] = useState(false);
+  const [privateCategory, setPrivateCategory] = useState("");
+  const [privateNote, setPrivateNote] = useState("");
+  const [privateUpdatedAt, setPrivateUpdatedAt] = useState<string | null>(null);
   const [selectedReceiptFields, setSelectedReceiptFields] = useState<TransactionReceiptField[]>(
     DEFAULT_RECEIPT_FIELDS,
   );
 
   useEffect(() => {
     closeButtonRef.current?.focus();
-  }, []);
+    const annotation = readTransactionAnnotation(transaction.hash);
+    setPrivateCategory(annotation?.category ?? "");
+    setPrivateNote(annotation?.note ?? "");
+    setPrivateUpdatedAt(annotation?.updatedAt ?? null);
+  }, [transaction.hash]);
 
   const close = () => {
     onClose();
@@ -361,6 +373,69 @@ export default function TransactionDetailsDrawer({
             <dd className="break-words">{transaction.memo || "No memo"}</dd>
           </div>
         </dl>
+
+        <section className="mt-8 rounded-lg border border-gray-800 p-4" aria-labelledby="private-transaction-details-title">
+          <h3 id="private-transaction-details-title" className="text-sm font-semibold">Private transaction details</h3>
+          <p className="mt-1 text-xs text-gray-400">Stored only in this browser and never added to the ledger record.</p>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <label className="text-xs text-gray-300">
+              Category
+              <input
+                aria-label="Private transaction category"
+                value={privateCategory}
+                maxLength={32}
+                onChange={(event) => setPrivateCategory(event.target.value)}
+                placeholder="e.g. Travel"
+                className="mt-1 w-full rounded border border-gray-700 bg-gray-900 px-3 py-2 text-sm text-white"
+              />
+            </label>
+            <label className="text-xs text-gray-300 sm:col-span-2">
+              Private note
+              <textarea
+                aria-label="Private transaction note"
+                value={privateNote}
+                maxLength={500}
+                rows={3}
+                onChange={(event) => setPrivateNote(event.target.value)}
+                placeholder="Optional note visible only to you"
+                className="mt-1 w-full rounded border border-gray-700 bg-gray-900 px-3 py-2 text-sm text-white"
+              />
+            </label>
+          </div>
+          {privateUpdatedAt && (
+            <p className="mt-2 text-xs text-gray-500">Saved privately {new Date(privateUpdatedAt).toLocaleString()}</p>
+          )}
+          <div className="mt-3 flex gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                const saved = saveTransactionAnnotation(transaction.hash, privateCategory, privateNote);
+                setPrivateUpdatedAt(saved?.updatedAt ?? null);
+                toast.success(saved ? "Private details saved" : "Private details cleared");
+              }}
+            >
+              Save private details
+            </Button>
+            {(privateCategory || privateNote) && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  deleteTransactionAnnotation(transaction.hash);
+                  setPrivateCategory("");
+                  setPrivateNote("");
+                  setPrivateUpdatedAt(null);
+                  toast.success("Private details deleted");
+                }}
+              >
+                Delete
+              </Button>
+            )}
+          </div>
+        </section>
 
         <h3 className="mt-8 text-sm font-semibold">Operations</h3>
         {transaction.operations.length ? (

@@ -87,6 +87,8 @@ These are all the keys the client reads or writes. The source of truth is `STORA
 | `session_expiration` | localStorage | `services/sessionService.ts` | Until logout or session end | ✅ | Personal | Expiry timestamp for cross-tab session sync |
 | `trusted_session_labels` | localStorage | `utils/sessionLabels.ts` | Until logout or label removal | ✅ | Personal | User-defined labels keyed by server session id; no additional device metadata |
 | `pinned_contacts_by_account` | localStorage | `utils/pinnedContacts.ts` | Until logout or pin removal | ✅ | Personal | Contact ids pinned under the current signed-in account |
+| `hide-zero-wallet-assets` | localStorage | `components/dashboard/TrustlinesPanel.tsx` | Persistent | ❌ | Preference | Whether zero-balance trustline assets are hidden from wallet views |
+| `transaction_private_annotations` | localStorage | `utils/transactionAnnotations.ts` | Until logout or explicit deletion | ✅ | Personal | Private category and note values keyed by transaction hash; never changes ledger fields |
 | `linked_wallet_accounts` | localStorage | `utils/walletAccounts.ts` | Until logout or account removal | ✅ | Personal | Locally linked Stellar account addresses, labels, and capability snapshots |
 | `active_wallet_account_id` | localStorage | `utils/walletAccounts.ts` | Until logout or active account switch | ✅ | Personal | Id of the locally active linked wallet account |
 | `refresh_token` | localStorage | `services/api.ts` | Legacy: never written, only removed | ✅ | Credential | Refresh tokens are HTTP-only cookies |
