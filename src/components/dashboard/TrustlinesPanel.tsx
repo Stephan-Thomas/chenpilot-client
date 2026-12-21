@@ -46,6 +46,7 @@ export function TrustlinesPanel({ trustlines: trustlineProp, onRemoveTrustline }
   const [snapshots, setSnapshots] = useState<Record<string, AssetMetadataSnapshot>>({});
   const [categoryDrafts, setCategoryDrafts] = useState<Record<string, string>>({});
   const [hidden, setHidden] = useState<string[]>([]);
+  const [hideZeroBalances, setHideZeroBalances] = useState(false);
   const [details, setDetails] = useState<TrustlineItem | null>(null);
   const [selectedForRemoval, setSelectedForRemoval] = useState<TrustlineItem | null>(null);
   const [assetCode, setAssetCode] = useState("");
@@ -56,13 +57,16 @@ export function TrustlinesPanel({ trustlines: trustlineProp, onRemoveTrustline }
     setUserGroups(readAssetUserGroups());
     setSnapshots(readAssetMetadataSnapshots());
     try { setHidden(JSON.parse(localStorage.getItem("hidden-wallet-assets") ?? "[]")); } catch { setHidden([]); }
+    setHideZeroBalances(localStorage.getItem("hide-zero-wallet-assets") === "true");
   }, []);
 
   useEffect(() => {
     if (publicKey) void dispatch(fetchTrustlines(publicKey));
   }, [dispatch, publicKey]);
 
-  const visibleTrustlines = trustlines;
+  const visibleTrustlines = hideZeroBalances
+    ? trustlines.filter((item) => Number(item.balance) !== 0)
+    : trustlines;
   const grouped = useMemo(() => {
     const groups = new Map<string, TrustlineItem[]>();
     visibleTrustlines.forEach((item) => {
@@ -127,7 +131,24 @@ export function TrustlinesPanel({ trustlines: trustlineProp, onRemoveTrustline }
 
   return (
     <div className="rounded-xl border border-gray-800 bg-gray-900/40 p-5 text-gray-100 shadow-sm">
-      <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="text-lg font-semibold text-gray-100">Asset Trustlines</h3><label className="text-xs text-gray-400">Group assets<select aria-label="Group assets" value={groupMode} onChange={(event) => setGroupMode(event.target.value as AssetGroupMode)} className="ml-2 rounded border border-gray-700 bg-gray-900 px-2 py-1 text-white"><option value="none">No grouping</option><option value="issuer">By issuer</option><option value="category">By my category</option></select></label></div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h3 className="text-lg font-semibold text-gray-100">Asset Trustlines</h3>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-xs text-gray-400">
+            <input
+              type="checkbox"
+              checked={hideZeroBalances}
+              onChange={(event) => {
+                setHideZeroBalances(event.target.checked);
+                localStorage.setItem("hide-zero-wallet-assets", String(event.target.checked));
+              }}
+              className="h-4 w-4"
+            />
+            Hide zero-balance assets
+          </label>
+          <label className="text-xs text-gray-400">Group assets<select aria-label="Group assets" value={groupMode} onChange={(event) => setGroupMode(event.target.value as AssetGroupMode)} className="ml-2 rounded border border-gray-700 bg-gray-900 px-2 py-1 text-white"><option value="none">No grouping</option><option value="issuer">By issuer</option><option value="category">By my category</option></select></label>
+        </div>
+      </div>
 
       <div className="mt-4 flex flex-wrap gap-2">
         {POPULAR_ASSETS.map((item) => <button key={item.code} type="button" onClick={() => { setAssetCode(item.code); setIssuer(item.issuer); }} className="rounded-full border border-gray-700 px-3 py-1 text-xs text-gray-300 hover:text-white">{item.name}</button>)}
