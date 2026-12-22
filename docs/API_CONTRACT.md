@@ -571,6 +571,8 @@ The send-payment UI now requires explicit confirmation before calling the paymen
 
 The backend should return an explicit `confirmed` result only after it has authoritative confirmation. A `not_found` or unavailable status is not permission to resubmit: the client retains the original key and asks the user to check again. Ensure `/payments/status` is scoped to the authenticated user and does not disclose another user's payment status.
 
+The send page's multiple-recipient workflow accepts at most 10 entries and submits them sequentially as independent `POST /payments` operations. Each entry receives its own idempotency key and status lookup; this is not an atomic or server-side batch operation. The UI reports each result separately, and a failure does not roll back payments already confirmed.
+
 ## Contacts Endpoints
 
 `Contact` is `{ id, name, address, tokenType, createdAt, updatedAt, avatar?, isFavorite?, lastUsed? }`. Create and update accept `tokenType` from the canonical set `XLM | USDC | USDT | BTC | ETH | AQUA`, which is defined once in `SUPPORTED_ASSETS` (`src/types/index.ts`) and shared by the contact editor, send form, contact picker, and Zod schemas. Passing a legacy value not in that set (e.g. `STRK`, `DAI`) will be rejected by the client's Zod schema with an actionable error message listing the supported tokens before the request reaches the server.
