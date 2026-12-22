@@ -8,10 +8,29 @@ The browser never holds private keys and never signs. Every endpoint below that 
 
 ## Base URLs And Authentication
 
+Environment variables beginning with `NEXT_PUBLIC_` are browser-visible configuration. They may contain public endpoints and identifiers, but never credentials or tokens. Server/CI secrets must remain unprefixed and must not be read by client code. See `SECURITY.md` → "Secret-Handling & Development Rules".
+
 - `ApiService` uses `NEXT_PUBLIC_API_BASE_URL`, defaulting to `http://localhost:2333`.
 - `AgentService` uses `NEXT_PUBLIC_AGENT_API_URL`, also defaulting to `http://localhost:2333`. These clients are separate even when configured to the same host.
+- Public API, agent, and socket origins are parsed at startup. Production requires HTTPS; credentials, fragments, malformed URLs, and non-HTTP(S) schemes are rejected. HTTP is permitted only in development/test for local backend origins.
 - `ApiService` attaches `Authorization: Bearer <access-token>` when a token is present. Its explicit refresh call and the 401 interceptor send `POST /auth/refresh` with cookies (`withCredentials: true`).
+
+### Modular Domain Architecture and Single Configured Client (#322)
+
+To keep service interactions cohesive and maintainable, API interactions are partitioned into domain-specific modules located under `src/services/api/`:
+- **AuthApi (`src/services/api/auth.ts`)**: Authentication, user profile, session management, and MFA.
+- **WalletApi (`src/services/api/wallet.ts`)**: Starknet/Stellar wallet, account status, deployment, funding, transactions, payments, and trustlines.
+- **ChatApi (`src/services/api/chat.ts`)**: AI agent queries, tool execution, memory, chat history, and prompt versions.
+- **ContactsApi (`src/services/api/contacts.ts`)**: Contact list management, CRUD operations, and multi-device backend-backed contact synchronization with conflict handling and explicit account boundaries.
+- **LiquidityApi (`src/services/api/liquidity.ts`)**: Liquidity pool statistics.
+- **AuditApi (`src/services/api/audit.ts`)**: Audit log querying and exports.
+
+All domain modules share a single configured `ApiClient` instance (`src/services/api/client.ts`), ensuring:
+1. **Single Client Ownership**: One configured Axios client instance owns request and response interceptors, base URL configuration, correlation IDs (`X-Correlation-ID`), and retry backoff.
+2. **Unified Session & Token Refresh**: Authentication tokens and 401 token refresh state are centralized in the single client. When a token is refreshed or updated, it immediately propagates across all domain requests without duplicate network configurations or split authentication states.
+3. **Backward Compatibility**: `ApiService` (`src/services/api.ts`) and the `apiService` singleton compose these domain modules and preserve all existing method signatures and exports for backwards compatibility.
 - Next.js rewrites `/horizon/:path*` to `${NEXT_PUBLIC_API_BASE_URL || 'http://localhost:2333'}/proxy/:path*`. `horizonFetch` calls the local `/horizon` path; keep the backend `/proxy/:path*` handler available. Stellar Horizon reads made through `horizonFetch` are in `src/store/slices/accountSlice.ts`, not these service endpoint lists.
+- The full Horizon proxy URL (`<origin>/horizon`) is resolved lazily by `getHorizonProxyUrl()` in `src/config/env.ts`. This function must be called at runtime (inside a component, hook, or event handler) and must not be read at module-initialisation time. On the server it returns the relative path `/horizon`; in the browser it returns `${window.location.origin}/horizon`. Do not store the return value in a module-level constant.
 - `NEXT_PUBLIC_STELLAR_NETWORK` must be explicitly set to `mainnet` or `testnet` for the UI to identify the active network. Missing or unsupported values display `Network unknown`; do not infer it from `NODE_ENV`. The backend Horizon proxy and payment execution service must be configured for the same network. This frontend configuration does not itself switch backend networks.
 - `ApiResponse<T>` is the declared envelope for many methods:
 
@@ -23,19 +42,59 @@ The browser never holds private keys and never signs. Every endpoint below that 
 
 	Not all methods use this envelope: login/register have dedicated response types, balance has its own shape, and agent responses use `result`.
 
+## Contact Synchronization Contract (#sync-contacts)
+
+Contacts can be synchronized across signed-in devices via `ContactsApi` (`src/services/api/contacts.ts`).
+
+- **Endpoint**: `POST /contacts/sync`
+- **Request Payload**: `{ contacts: ContactSyncItem[]; lastSyncedAt?: string; deviceId?: string }`
+- **Conflict Handling**: The backend resolves conflicts using a Last-Write-Wins (LWW) strategy based on `updatedAt` timestamps or explicit version counters, returning merged contact lists and unresolved conflict markers when manual resolution is required.
+- **Account Boundaries**: Contact sync requests are scoped to the authenticated user bearer token's account boundaries; cross-account contact leakage is strictly prohibited by backend authorization.
+
+## Payment Memos and Requirements
+
+When submitting payments (`POST /payments` or equivalent wallet transfer endpoints), destinations may specify memo requirements (`text`, `id`, or `hash`). The frontend distinguishes optional user notes from mandatory destination memos, validating format constraints (max lengths: text 28 chars, id 20 digits, hash 64 hex chars) and incorporating memo type and requirements into the final transaction review and request payload.
 ## Error Handling And User Messages
 
 - Axios HTTP failures normally reject with an Axios error; the client does not normalize every backend error body into `ApiError`. `ApiError.status` is a number, not a closed set of application error codes. The backend error envelope beyond that type is not specified here.
-- A 401 on an `ApiService` request triggers one queued refresh attempt and then retries the original request once. If refresh fails, local auth is cleared and the browser is sent to `/auth/login`. The auth UI may show the rejected thunk/error message.
+- A 401 on an `ApiService` request triggers one queued refresh attempt and then retries the original request once. If refresh fails, local auth is cleared and the browser is sent to `/auth/login?next=<safe-current-path>`. The client preserves only same-origin application paths and never echoes the raw backend login error in the auth UI.
+- Requests may include `X-Correlation-ID`. This is a safe diagnostic identifier, not authentication or a payload field. The backend MAY echo `X-Correlation-ID` or `X-Request-ID` in the response. The client keeps the value in structured diagnostic details and logs only status, method/code, and correlation metadata; prompts, tokens, private keys, wallet secrets, and response payloads are excluded. Backend log correlation support is not currently guaranteed by this contract.
 - The retry interceptor retries eligible network failures and the configured 408, 429, and 5xx statuses, subject to method safety; 503 is retried for any method. It exposes retry state to the UI. This is transport retry behavior, not an application error envelope.
+- **Notification History**: Transient toasts and asynchronous transaction/agent event notices are archived in client-side state (`uiSlice.notifications`) with explicit read and clear controls (#318). Only non-sensitive metadata (outcome status, timestamp, transaction hash, category, message, and target route link such as `/transactions` or `/chat`) is persisted. The history is bounded to 20 items and is strictly user-scoped; all stored notifications are cleared on logout (`clearUserScopedStorage`).
 - Contact wrappers specially handle 404: `GET /contacts` becomes `{ success: true, data: [], message: ... }`; contact create/update/delete become `{ success: false, status: 404, message: ... }`. Other failures reject. The contacts page and send flow now use these wrappers; contact requests are blocked while the browser is offline and are not queued.
 - Agent query wrappers catch failures and return `result.success: false`. Messages containing `invalid query`, `timeout`, or `network` map to friendly text; other failures use a generic unavailable/query-failed message. Chat displays the returned error/message to the user.
 - The Google sign-in surface displays the caught error text. The liquidity widget displays generic inline errors (`Failed to fetch liquidity data` or `Error loading liquidity statistics`) rather than the backend message.
 - Login/register forms dispatch auth thunks; the backend response contract is documented in the Authentication Endpoints table below.
 
+### Error Codes Consumed by Wallet Screens (#544)
+
+Wallet, send and agent screens consume the codes below. "Automatic retry" means
+`src/utils/retryUtils.ts` may replay the request; agent `errorKind` retry is a
+separate user-driven decision (`isRetryableErrorKind`). No code in this table
+causes a state-changing payment to be replayed automatically: requests marked
+`paymentOperation` are never retried, even on `503`.
+
+| Code | Source and shape | Automatic retry | User-facing treatment | Verified by |
+| --- | --- | --- | --- | --- |
+| `REAUTH_REQUIRED` | `401`/`403` body code on sensitive account/settings actions, e.g. `{ "code": "REAUTH_REQUIRED", "maxAgeSeconds": 300 }` | No; the 401 refresh interceptor explicitly rethrows it | Password step-up prompt; local auth is not cleared and no logout redirect occurs | `walletErrorCodes.test.ts`, `reauth.test.ts` |
+| `protocol_error` | `200` from `POST /query` whose body fails `parseAgentEnvelope` | No; the request already succeeded at transport level | `result.success: false` with a generic "could not understand" message; never rendered as a successful answer | `walletErrorCodes.test.ts`, `agentEnvelope.test.ts` |
+| `timeout` | `ECONNABORTED`/`ETIMEDOUT`, a "timeout" message, or HTTP `408`/`504` | Yes for read-only requests; state-changing queries show **Check status** instead of a retry | "Taking longer than expected"; the user is warned the action may still be running | `walletErrorCodes.test.ts`, `agentServiceTimeout.test.ts` |
+| `network` | `ERR_NETWORK`, no HTTP response, or a "network" message | Yes on idempotent methods only | "Check your internet connection and try again" | `walletErrorCodes.test.ts` |
+| `server` | `429` or any `5xx` (including `503`) | Classification: yes. Transport replay: idempotent methods only, except `503` on any non-payment method | Generic unavailable copy; `503` health bodies may be reported as degraded rather than as a blank outage | `walletErrorCodes.test.ts`, `retryUtils.test.ts`, `agentServiceHealth.test.ts` |
+| `unknown` | Anything the classifier cannot categorize | Yes | Generic unavailable copy; no backend detail is shown | `walletErrorCodes.test.ts` |
+| `invalid_query` | Other `4xx`, or a message containing "invalid query" | No; the same prompt would fail again | "I didn't understand that…" rephrase prompt; no retry button | `walletErrorCodes.test.ts`, `agentServiceRetry.test.ts` |
+| `unauthenticated` | `401`/`403` from the agent, or "not authenticated" | No | "Please sign in again to continue"; no automatic logout for the agent path | `walletErrorCodes.test.ts` |
+| `not_found` | `200 { "status": "not_found" }` from `GET /query/{clientRequestId}/status` | State-changing queries are resent only after `not_found`, with the same `clientRequestId` | Treated as "the backend never saw this action" | `walletErrorCodes.test.ts`, `agentServiceRetry.test.ts` |
+| `completed` / `pending` | `200` status values from the same endpoint | No resend | The late result replaces the failed reply, or the user is asked to check again shortly | `walletErrorCodes.test.ts` |
+| `unknown` status | Missing/unreachable status endpoint | No resend without explicit user confirmation | Asks the user to check transaction history before "Retry anyway" | `walletErrorCodes.test.ts`, `agentServiceRetry.test.ts` |
+
+Transport codes `408`, `429` and `5xx` come from `RETRY_CONFIG.RETRYABLE_STATUS_CODES`;
+`401` is owned by the token-refresh interceptor, and contact `404` has its own
+wrapper contract under "Error Handling And User Messages" above.
+
 ## Privacy-Safe Authentication Errors (Account-Enumeration Resistance)
 
-Login and registration errors are normalized on the client before reaching the user.  `AuthService.normalizeLoginError` and `AuthService.normalizeRegisterError` collapse **all** backend failure reasons — including wrong password, user-not-found, email-already-taken, 401, and 409 responses — into a single generic message.  The raw backend message is written only to `console.error` (a redacted log) and is never surfaced in a toast, inline error, or any other UI element.
+Login and registration errors are normalized on the client before reaching the user.  `AuthService.normalizeLoginError` and `AuthService.normalizeRegisterError` collapse **all** backend failure reasons — including wrong password, user-not-found, email-already-taken, 401, and 409 responses — into a single generic message.  Both methods accept an optional `lang` parameter to return the generic message localized to the user's active language (#295).  The raw backend message is written only to `console.error` (a redacted log) and is never surfaced in a toast, inline error, or any other UI element.
 
 This means:
 
@@ -45,6 +104,14 @@ This means:
 Client-side Zod field validation (format, length, strength) is unaffected and continues to show targeted field-level messages because those checks fire before a network call is made — they reveal nothing about account state.
 
 The backend SHOULD return the same HTTP status (401 for login failures, 409 for duplicate email) and MAY include a descriptive `message` in the response body.  That body message is intentionally discarded by the client.  Do not add UI code that reads `error.response.data.message` for login or registration errors.
+
+Successful login or reauthentication may restore the protected destination supplied by `?next=` only when it is a same-origin application path (single-leading-slash, no protocol-relative or backslash form). Failed reauthentication keeps the current password form state; the password is cleared only on cancellation or successful completion.
+
+## Trustline Removal And Hidden Assets
+
+Trustline removal remains a backend-mutating operation. The client must display the exact asset code and issuer and warn that removal can stop future receipt before sending `removeAccountTrustline`. It must report the actual success or failure result after confirmation and must not claim success beforehand. No backend contract change is required.
+
+Hidden wallet assets are a client-only presentation preference stored in `localStorage` under `hidden-wallet-assets`. Hiding an asset does not remove or alter its trustline or balance. The trustline/asset management surface remains available to show it again.
 
 ## Agent Endpoints
 
@@ -213,6 +280,7 @@ The live socket event `chat:message` must carry the same `{ cursor, message }` p
 | `delta` | `{"requestId":"...","seq":0,"text":"Checking "}` | Appends `text` in `seq` order; `seq` starts at 0 and increases by 1. A repeated or older `seq` is ignored. |
 | `final` | `{"requestId":"...","result":{"success":true,"data":"Your balance is 100 XLM","error":null}}` | Same `result` shape as `POST /query`. **Authoritative:** it replaces the streamed text, so content is never shown twice. Ends the request. |
 | `error` | `{"requestId":"...","message":"tool crashed"}` | Ends the request with a failed `result` (`error` = `message`). |
+| `tool` | `{"requestId":"...","category":"wallet","status":"started"}` | Optional (#679). Shown under "ChenPilot is thinking…" as a fixed label per category ("Checking wallet balances…"). `category` must be one of `wallet`, `payments`, `trading`, `defi`, `contacts`, `market_data`, `transactions`, `search`; `status` is `started`/`running`, `completed`/`done`, or `failed`/`error`. Any other field (tool name, arguments, results, addresses) is discarded before it reaches the UI, and unknown categories are not shown. Does not end the request. |
 
 Unknown events and malformed JSON are ignored.
 
@@ -221,6 +289,20 @@ Unknown events and malformed JSON are ignored.
 - **Interrupted stream:** a stream that ends without `final` is reported as `{"success":false,"error":"stream_incomplete"}`. Partial text is never treated as the answer.
 - **Cancellation:** `ChatEngine` aborts the in-flight `sendMessage` thunk when the route changes or the chat unmounts. The `AbortSignal` cancels the fetch and stops the body reader. The partial preview is cleared without an error bubble, the user message is marked `failed`/`cancelled`, and late deltas are dropped because they no longer match the in-flight request id. The backend should stop work when the client disconnects.
 - **Rendering:** partial text is rendered with `AgentMarkdown`, under the same safety policy as final messages (`docs/MARKDOWN_SAFETY.md`).
+
+### Response Continuation (#677)
+
+**Proposed; backend support not yet confirmed.** A reply counts as truncated only when `result.truncated` is `true` or `result.finishReason` (alias `stopReason`) is `length`, `max_tokens`, `max_output_tokens` or `truncated`. The client never guesses from the text. Such a reply shows "This response was cut off" and a **Continue response** action.
+
+Continuing sends `POST /query` (or `/query/stream`) with a fresh `clientRequestId`, `query` set to a short fixed instruction (`"Continue your previous response from exactly where it stopped."`) and `"continuation":{"requestId":"<requestId of the truncated reply>"}`. The user's original prompt is not resent and no user message is added. The returned `data` is appended to the same reply; if it is truncated again, the user can continue again. A failed continuation leaves the reply unchanged and shows an error toast. Backends without continuation support should answer from conversation context or fail. They must not re-run the original prompt's actions.
+
+### Response Versions (#678)
+
+Client-only. **Regenerate** on the latest reply re-sends its prompt and stores the answer as a new version of the same message (`metadata.versions`, oldest first, at most 10; `metadata.activeVersion`). Earlier answers stay available through the "Version n of m" control. Each version keeps its own content, citations, execution trace, truncation flag and request id. Versions are saved with the local chat history. No new endpoint.
+
+### Confirmation Gate For Consequential Actions (#680)
+
+Before the client sends a request that may change account or application state, the user must review and confirm it. That covers sending, transferring, paying or withdrawing funds, swapping or trading, deposit/lend/borrow/stake/claim and other DeFi position changes, deploying or invoking contracts, adding/editing/removing contacts or trustlines, and changing account settings. Read-only questions are not gated. Regenerating a reply to such a prompt asks again. Cancelling keeps the typed text. Confirmed requests carry `"actionConfirmed": true`. Other requests omit the field. Backends may use it to require confirmation, but the field is a client hint, not authorization: signing and authorization rules in "Signing And Authorization Boundary" still apply.
 
 ## Chat History Endpoint
 
@@ -243,6 +325,29 @@ Pagination (#264):
 - **Stale or stuck cursors:** the client only advances the cursor if the response belongs to the cursor it currently holds, so a late response cannot move it backwards. A page that returns the same cursor it was requested with is treated as the end.
 - **One request at a time:** a page request is skipped while another is in flight or when there is nothing older. A failed page keeps the cursor and shows "Retry loading older messages".
 - **Scroll position:** the history view records `scrollTop`/`scrollHeight` before requesting an older page and shifts `scrollTop` by the added height after it is prepended (`usePrependScrollAnchor`), so the view does not jump.
+
+## Notification Preferences (#301)
+
+**Proposed; backend support not yet confirmed.** These routes are used by `NotificationPreferencesSection` (Settings → Notifications) through `apiService`.
+
+| Endpoint | Request example | Success response example | UI surface / behavior |
+| --- | --- | --- | --- |
+| `GET /users/me/notification-preferences` | No body; bearer token. | `{"transactions":true,"chat":false}` | Loads the saved values into controlled checkboxes. `404`/`501` shows the controls as unavailable; other failures show "Try again". |
+| `PUT /users/me/notification-preferences` | `{"transactions":true,"chat":false}` (full object) | The saved object | Sent on every toggle. On failure the checkbox reverts to the saved value and a "Retry" re-sends the same change. |
+
+Both fields are booleans. A response missing either field is treated as a load failure.
+
+## Message Translation (#83)
+
+**Proposed; backend support not yet confirmed.**
+
+| Endpoint | Request example | Success response example | UI surface / behavior |
+| --- | --- | --- | --- |
+| `POST /translate` | `{"text":"¿Cuál es el saldo de mi cartera?","targetLanguage":"en"}` | `{"translatedText":"What is my wallet balance?","detectedLanguage":"es"}` | `MessageTranslation` under chat messages. Failures (including 404/501) show "Translation is unavailable right now." |
+
+- **When the button appears:** a "Translate to <language>" button shows only on messages that `detectLanguage` (`src/lib/translation.ts`) identifies as a different language from the user's preference. Detection is a lightweight client heuristic for en/ar/es/fr.
+- **Display:** the translation appears inline below the message, labelled "Translated from <language>". The original text is never replaced, and the button toggles the translation off again.
+- **Preference:** set under Settings → Language → "Translate messages into" (`ui.translationLanguage`, stored in `localStorage["translation_language"]`). The default, "Same as app language", follows the UI language.
 
 ## Authentication Endpoints
 
@@ -278,22 +383,31 @@ Field names map onto form inputs `email`, `password` and `name`. The aliases `us
 
 `User` response fields are `id`, `email`, `name`, `address`, `publicKey`, `isDeployed`, `isFunded`, `tokenType`, `authProvider`, `isEmailVerified`, `createdAt`, and `updatedAt`. `RegisterResponse` additionally declares `stellarAccount`, the backward-compatible `starknetAccount` alias, and `setupStatus` with funding/deployment results.
 
+The client validates successful login, registration, and Google-auth response bodies at the API boundary before accepting their token. Profile user envelopes are validated before Redux can store them. Malformed bodies reject with `BackendResponseValidationError`; unknown additional fields are allowed for forward compatibility. The backend must keep the documented required fields and response types.
+
 | Endpoint | Request example | Success response example | UI surface / behavior |
 | --- | --- | --- | --- |
 | `POST /auth/register` | `{"email":"ada@example.test","password":"Example123!","name":"Ada"}` | `{"success":true,"message":"Registered","data":{"user":{"id":"u1","email":"ada@example.test","name":"Ada","address":"G...","publicKey":"G...","isDeployed":true,"isFunded":true,"tokenType":"XLM","authProvider":"email","isEmailVerified":false,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"},"token":"<jwt>","stellarAccount":{"address":"G...","publicKey":"G...","isDeployed":true},"starknetAccount":{"address":"G...","publicKey":"G...","isDeployed":true},"setupStatus":{"funding":{"success":true,"amount":"10"},"deployment":{"success":true},"fullyReady":true}}}` | Registration form; API wrapper available. |
 | `POST /auth/login` | `{"email":"ada@example.test","password":"Example123!"}` | `{"success":true,"message":"Signed in","data":{"user":{"id":"u1","email":"ada@example.test","name":"Ada","address":"G...","publicKey":"G...","isDeployed":true,"isFunded":true,"tokenType":"XLM","authProvider":"email","isEmailVerified":true,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"},"token":"<jwt>","stellarAccount":{"address":"G...","publicKey":"G...","isDeployed":true},"starknetAccount":{"address":"G...","publicKey":"G...","isDeployed":true}}}` | Login form; API wrapper available. |
-| `POST /auth/google-auth` | `{"token":"<google-id-token>"}` | Same declared shape as `LoginResponse` above. | Google sign-in flow; errors are shown in a toast. |
+| `POST /auth/google-auth` | `{"token":"<google-id-token>"}` | Same declared shape as `LoginResponse` above. | Google Identity Services credential flow; failures are recoverable in the sign-in form and provider credentials are never included in user-visible errors. |
 | `GET /auth/verify-email/{token}` | `GET /auth/verify-email/<verification-token>` | `{"success":true,"data":{"message":"Email verified"}}` | Service method only; no direct screen caller found. |
 | `POST /auth/resend-verification` | `{"email":"ada@example.test"}` | `{"success":true,"data":{"message":"Verification email sent"}}` | Service method only; no direct screen caller found. |
 | `POST /auth/forgot-password` | `{"email":"ada@example.test"}` | `{"success":true,"data":{"message":"Reset email sent"}}` | Service method only; no direct screen caller found. |
 | `POST /auth/reset-password/{token}` | `POST /auth/reset-password/<reset-token>` with `{"password":"NewExample123!"}` | `{"success":true,"data":{"message":"Password reset"}}` | Service method only; no direct screen caller found. |
 | `POST /auth/logout` | `{}`; cookies are included. | `204 No Content`; body is ignored. | Logout action from the chat layout/auth service; local credentials are cleared even if the request fails. |
+| `POST /auth/sessions/revoke-others` | `{}`; bearer token and cookies are included. | `{"success":true,"data":{"currentSessionRevoked":false}}` (or a direct `{ "currentSessionRevoked": true }` response). | Settings action to revoke all other sessions. The backend must report whether it also revoked the calling session; the client only clears local auth and redirects when this flag is true. This endpoint is a frontend integration contract and must be implemented by the backend. |
 | `POST /auth/refresh` | `{}`; cookies are included. | `{"token":"<new-jwt>"}` | Auth refresh thunk and automatic 401 refresh interceptor. |
 | `GET /auth/me` | No body; bearer token when available. | `{"success":true,"data":{"id":"u1","email":"ada@example.test","name":"Ada","address":"G...","publicKey":"G...","isDeployed":true,"isFunded":true,"tokenType":"XLM","authProvider":"email","isEmailVerified":true,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}}` | `fetchProfile` auth thunk; the thunk consumes the `User` on success. |
 | `GET /auth/profile` | No body; bearer token when available. | `{"success":true,"data":{"id":"u1","email":"ada@example.test","name":"Ada","address":"G...","publicKey":"G...","isDeployed":true,"isFunded":true,"tokenType":"XLM","authProvider":"email","isEmailVerified":true,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}}` | Service method only; no direct screen caller found. |
 | `PUT /auth/profile` | `{"name":"Ada Lovelace"}` (any `Partial<User>` fields). | `{"success":true,"data":{"id":"u1","email":"ada@example.test","name":"Ada Lovelace","address":"G...","publicKey":"G...","isDeployed":true,"isFunded":true,"tokenType":"XLM","authProvider":"email","isEmailVerified":true,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z"}}` | Service method; profile update route available. |
 | `POST /auth/change-password` | `{"currentPassword":"Example123!","newPassword":"NewExample123!"}` | `{"success":true,"data":{"message":"Password changed"}}` | Service method only; no direct screen caller found. |
 | `DELETE /auth/account` | No body; bearer token when available. | `{"success":true,"data":{"message":"Account deleted"}}` | Service method only; clears the in-memory/local token after the request resolves. |
+
+**Google callback shape.** The current client uses Google Identity Services to receive an ID-token credential in a JavaScript callback and posts it to `/auth/google-auth`. It does not use an authorization-code redirect callback, so there is no OAuth `state` value in the current client/backend contract. If a redirect-based flow is introduced, the backend must issue and validate an unpredictable, short-lived, single-use state value; the client must compare it before accepting the provider response. The backend must independently verify the Google ID token and must not echo the token in error responses.
+
+**Expired sessions.** When API authentication expires and refresh fails, the client clears user-scoped browser state and protected Redux data, then routes to `/auth/login?reason=session-expired&returnTo=<encoded-path>`. The login page accepts only same-origin internal return paths and resumes there after successful authentication; unsafe or authentication-page destinations fall back to `/chat`.
+
+**Background-tab resume.** On `visibilitychange` to visible and `pageshow`, the client reconciles its absolute session deadline and proactively refreshes the session for authenticated users, so a throttled timer or earlier server expiry cannot leave stale auth active. Protected API requests remain server-authoritative: a `401` follows the existing single-refresh flow above. This adds no backend endpoint or response requirement. Registration name, email, and password values are form-local and are cleared when the user leaves or restores the registration page; unrelated preference storage is untouched.
 
 ### Re-authentication For Sensitive Actions (#255)
 
@@ -374,13 +488,26 @@ Protected settings actions include password changes, MFA changes, and device man
 - Storage & Security: The client **never** persists MFA secrets, temporary OTP codes, or recovery codes in `localStorage` or `sessionStorage`. All sensitive values reside in volatile React state and are cleared on component unmount, cancellation, or flow completion.
 - Blockers: Production MFA cannot be marked enabled for accounts until the backend implements and confirms the `/auth/mfa/enroll` and `/auth/mfa/verify` routes.
 
+### Passkey Authentication (Proposed)
+
+Passkey support is browser-gated (`window.PublicKeyCredential` plus `navigator.credentials.create/get`) and requires HTTPS or `localhost`. The backend owns enrollment and authentication challenges, credential-to-user binding, origin/RP-ID validation, signature verification, and replay protection. The client never stores private-key or authenticator secret material.
+
+| Operation | Proposed endpoint | Client behavior |
+| --- | --- | --- |
+| Registration challenge | `POST /auth/passkeys/register/options` `{ email }` | Requests server challenge/options; creates a resident credential when supported. |
+| Registration verify | `POST /auth/passkeys/register/verify` `{ email, credential }` | Verifies the serialized public-key credential and only reports success after backend confirmation. |
+| Authentication challenge | `POST /auth/passkeys/authenticate/options` `{ email? }` | Requests discoverable or account-scoped authentication options. |
+| Authentication verify | `POST /auth/passkeys/authenticate/verify` `{ email?, credential }` | Verifies the assertion; a supported response supplies the existing login `user` and `token` session shape. |
+
+A 404/501 or unsupported browser falls back to password and Google sign-in. Registration is optional after account creation.
+
 ### Data Export Fallbacks
 
-`exportUserData()` tries these paths in order, moving to the next only on HTTP 404. Each successful response is consumed as a binary `Blob`, not JSON.
+`exportUserData()` tries these paths in order, moving to the next only on HTTP 404. Each successful response is consumed as a binary `Blob`, not JSON. The method accepts `{ onProgress, signal }` options: `onProgress` receives `{ loaded, total, percent }` download progress (percent is omitted when the total size is unknown) and `signal` aborts the in-flight request so the settings UI can offer cancellation. It resolves to `{ blob, fileName, mimeType }`: `fileName` is parsed from the response `Content-Disposition` header and sanitized (path separators, traversal and malformed headers fall back to `chenpilot-account-export.json`), and `mimeType` comes from the response `Content-Type` (falling back to `application/octet-stream` when absent or malformed).
 
 | Endpoint | Request example | Success response example | UI surface / behavior |
 | --- | --- | --- | --- |
-| `GET /data-export` | No body; bearer token when available. | `200` with `Content-Type: application/octet-stream` and downloadable bytes. | Service method only. |
+| `GET /data-export` | No body; bearer token when available. | `200` with `Content-Type` (used as the download MIME type) and downloadable bytes. | Settings → Danger zone "Export account data". |
 | `GET /data/export` | Same request; tried only if the preceding path returns 404. | `200` with downloadable bytes (`Blob`). | Service fallback candidate only. |
 | `GET /api/data-export` | Same request; tried only if both preceding paths return 404. | `200` with downloadable bytes (`Blob`). | Service fallback candidate only. |
 
@@ -388,13 +515,15 @@ Protected settings actions include password changes, MFA changes, and device man
 
 The service includes methods for Stellar/Starknet account and funding paths. `getAccountTransactions` is used by the account transaction flow.
 
+The `StellarTransaction` data model includes a `status` field that can be `'success'`, `'pending'`, or `'failed'`, distinct from the boolean `successful` flag which indicates whether the transaction settled on chain. The status filter on the transaction history page allows users to narrow results by outcome.
+
 | Endpoint | Request example | Success response example | UI surface / behavior |
 | --- | --- | --- | --- |
 | `POST /auth/starknet/deploy` | `{}` | `{"success":true,"data":{"transactionHash":"0xabc","contractAddress":"0xdef"}}` | Service method; Starknet deploy route. |
 | `GET /auth/starknet/balance` | No body; bearer token when available. | `{"success":true,"data":{"hasBalance":true,"balance":"12.5","required":"1","nativeBalance":"12.5"}}` | Service method; Starknet balance route. |
 | `GET /auth/starknet/status` | No body; bearer token when available. | `{"success":true,"data":{"isDeployed":true,"isFunded":true,"address":"G...","publicKey":"G..."}}` | Service method; Starknet status route. |
 | `POST /auth/funding/fund-account` | `{}` | `{"success":true,"data":{"transactionHash":"0xabc","amount":"10"}}` | Service method; funding route. |
-| `GET /auth/funding/auto-funding-stats` | No body. | `{"success":true,"data":{"totalFunded":10,"totalAccounts":8,"averageAmount":"5.25"}}` | Service method; funding statistics route. |
+| `GET /auth/funding/auto-funding-stats` | No body. | `{"success":true,"data":{"totalFunded":10,"totalAccounts":8,"averageAmount":"5.25"}}` | Service method; funding statistics route. Responses are validated against `autoFundingStatsResponseSchema`; empty or malformed envelopes reject with `BackendResponseValidationError` rather than being treated as zeroed statistics. |
 | `GET /auth/funding/funded-account-balance` | No body. | `{"success":true,"data":{"balance":"10","hasBalance":true}}` | Service method only; no direct screen caller found. |
 | `POST /auth/funding/batch-fund` | `{"amounts":["1","2.5"]}` | `{"success":true,"data":{"transactionHashes":["0xabc","0xdef"],"totalAmount":"3.5"}}` | Service method only; no direct screen caller found. |
 | `GET /account/{userId}/transactions?page={page}&limit={limit}` | `GET /account/u1/transactions?page=1&limit=10` | `{"success":true,"data":{"transactions":[],"total":0,"page":1,"limit":10}}` | Account transaction thunk/dashboard; errors are stored in account state. |
@@ -408,9 +537,15 @@ The service includes methods for Stellar/Starknet account and funding paths. `ge
 - **Contract Tests**: Verified in [`src/services/__tests__/apiContracts.test.ts`](../src/services/__tests__/apiContracts.test.ts).
 | `GET /account/{userId}/transactions?page={page}&limit={limit}` | `GET /account/u1/transactions?page=1&limit=10` | `{"success":true,"data":{"transactions":[{"id":"tx1","hash":"abc...","ledger":123,"created_at":"2026-01-01T00:00:00Z","source_account":"G...","fee_charged":"100","operation_count":1,"successful":true,"operations":[],"memo":"invoice-42","memo_type":"text"}],"total":1,"page":1,"limit":10}}` | Account transaction thunk/dashboard; errors are stored in account state. `memo` and `memo_type` are optional. `memo_type` may be `text`, `id`, `hash`, or `return`. The transactions page renders the memo below operations with a type badge; values longer than 40 characters are truncated in the UI with the full value accessible via the element's `title` attribute. |
 
+Balance and transaction envelopes are validated against the required fields and primitive types before leaving the service boundary. The transactions page also validates Horizon records before mapping or storing them. Malformed responses reject with a normalized `BackendResponseValidationError`; this is client-side validation and does not change the endpoint contract.
+
+Transaction-history reads pass an `AbortSignal` through the Horizon fetch. The transactions route aborts its initial, refresh, retry, and older-page reads when unmounted or when the active account changes. Cancellation is client-side; no additional backend endpoint or response shape is required.
+
 ### Transaction Schema & Direction Contract
 
 `StellarTransaction` records returned by `GET /account/{userId}/transactions` contain `id`, `hash`, `ledger`, `created_at`, `source_account`, `fee_charged`, `operation_count`, `successful`, `operations: StellarOperation[]`, and optional `direction`. Each `StellarOperation` contains `id`, `type`, `source_account`, optional `amount`, optional `asset` (or `asset_code`, `asset_issuer`, `asset_type`), optional `from`, optional `to`, and optional `direction`.
+
+`type` is the raw Horizon operation type string. The client keeps a curated label for the variants it renders — `payment`, `create_account`, `account_merge`, `manage_offer`, `create_passive_offer`, `set_options`, `change_trust`, `allow_trust`, `account_created`, `invoke_host_function`, `bump_sequence`, and `ext_soroban_op`, declared as `StellarOperationType` in `src/types/index.ts`. Types outside that list render verbatim, and a transaction whose first operation has no `type` renders as `Unknown`, so an unrecognised variant never blanks out or drops a row. The backend is free to add Horizon types without a client change.
 
 Direction classification (`incoming | outgoing | self | unknown`) is resolved dynamically for transaction rows against the signed-in user's active account address:
 - **`incoming`**: Destination account (`to`) matches active account address, and source account does not. Formatted with a `+` prefix and emerald styling.
@@ -448,6 +583,10 @@ When contacting an experimental backend that lacks dedicated `/contacts` routes:
 - `PUT /contacts/{id}`: Catches HTTP 404 and returns `{ success: false, status: 404, message: "Contact updates are available through the chat interface" }`.
 - `DELETE /contacts/{id}`: Catches HTTP 404 and returns `{ success: false, status: 404, message: "Contact deletion is available through the chat interface. Try: \"Remove John from my contacts\"" }`.
 - Non-404 errors (400, 401, 403, 500, network loss) reject with the underlying Axios error and are not converted into fallback success envelopes.
+
+The contacts route passes an `AbortSignal` through the contacts read and aborts it on unmount or authentication-state replacement. Expected cancellation does not populate the contacts error state; no backend contract change is required.
+
+Contact list and mutation success envelopes are runtime-validated before returning to callers. Required fields and token/memo enum values must match the documented `Contact` shape; unknown fields remain allowed. A malformed success envelope rejects rather than being treated as an empty contact list or a successful mutation. The existing 404 compatibility fallbacks are unchanged.
 
 | Endpoint | Request example | Success response example | UI surface / behavior |
 | --- | --- | --- | --- |
@@ -550,6 +689,43 @@ The client normalises and validates the payload using `sendPaymentSchema` (Zod) 
 
 Self-transfer behaviour: the client compares `recipientAddress` (normalised) against `state.auth.user.address` and surfaces a field-level warning with an acknowledgement checkbox. This is a UX guard only. The backend must independently decide whether to allow or reject self-transfers.
 
+## Admin And Audit Endpoints (#317)
+
+The admin audit screen (`/admin/audit`) is a privileged management surface for reviewing user activities and security audit logs.
+
+### Authorization Contract
+
+- **Required Authentication:** All `/audit` endpoints require Bearer token authentication via `Authorization: Bearer <access-token>`.
+- **Required Claims:**
+  - Role claim: `role: "admin"` (or `roles` array containing `"admin"`)
+  - Permission claim: `permissions` array containing `"admin:audit"` or `"admin.*"`
+- **Client-Side Role Checks Are Never Authorization:**
+  Client-side state (such as `user.role` or Redux auth state) is advisory and used exclusively for UI feedback (e.g. navigation labels, role indicators). The backend authorization middleware is the sole authoritative gate. The frontend must always coordinate with the backend authorization contract by requesting `/audit` and evaluating server status codes. A client-side claim of admin status must never bypass server-side authorization.
+
+### Memo Requirements
+Destinations may specify whether a memo is strictly required or optional.
+
+## Endpoints
+
+| Endpoint | Request example | Success response example | UI surface / behavior |
+| --- | --- | --- | --- |
+| `GET /audit` | `GET /audit?page=1&limit=25&sortBy=timestamp&sortOrder=desc` | `{"success":true,"data":{"logs":[...],"total":42,"page":1,"limit":25,"totalPages":2}}` | Admin audit screen (`/admin/audit`). Renders paginated audit events with filters and detail views. |
+| `GET /audit/:id` | `GET /audit/log-123` | `{"success":true,"data":{"id":"log-123","action":"user.login",...}}` | Detailed audit record inspection modal. |
+| `GET /audit/stats` | `GET /audit/stats` | `{"success":true,"data":{"totalLogs":100,"uniqueUsers":12,...}}` | Aggregate audit metrics dashboard. |
+| `GET /audit/export` | `GET /audit/export?action=admin.access` | CSV stream (`text/csv` Blob) | Audit log export download. |
+
+### Status Codes And Client State Behavior
+
+1. **`200 OK`**: Authorized. The client transitions to the `authorized` state and displays the audit log table, filters, and export controls.
+2. **`401 Unauthorized`**: Unauthenticated or expired token. The client initiates token refresh or redirects to `/auth/login`.
+3. **`403 Forbidden`**: Authenticated caller lacks the required role (`admin`) or permission (`admin:audit`).
+   - The backend MUST return `403 Forbidden` (e.g. `{ "success": false, "status": 403, "message": "Forbidden: Requires admin privileges" }`).
+   - The client MUST NOT display sample/mock data or the audit table.
+   - The client renders a dedicated `forbidden` state presenting role-aware access feedback (current user identity/role vs. required admin claim), an explanation of backend authorization boundaries, and navigation back to `/chat`.
+4. **`5xx / Network Errors`**: Service failure.
+   - The client renders a distinct `service-error` state with error feedback and a retry mechanism.
+   - The client MUST NOT fall back to sample or mock audit logs.
+
 ## Browser Security And CSP Reports
 
 Next.js applies the security headers defined in [`src/security/securityHeaders.ts`](../src/security/securityHeaders.ts) to every route. The content security policy allows Google OAuth and font endpoints, Stellar Horizon, and API/socket origins configured by `NEXT_PUBLIC_API_BASE_URL` and `NEXT_PUBLIC_SOCKET_URL`.
@@ -557,3 +733,63 @@ Next.js applies the security headers defined in [`src/security/securityHeaders.t
 Browsers can submit CSP violation reports to `POST /api/csp-report`. The endpoint accepts legacy `csp-report` and Reporting API `body` JSON, caps input at 16 KiB, and logs only the document URL, blocked URL, and violated directive. It does not require authentication because browsers send reports automatically. Production responses include HSTS; development responses omit HSTS and allow `unsafe-eval` for the development bundler. Review CSP reports when adding a browser integration, then add only its required origin to the policy.
 
 - `POST /auth/refresh` | `{}`; cookies are included. | `{"token":"<new-jwt>"}` | Auth refresh thunk and automatic 401 refresh interceptor. Socket connections safely update authentication and reconnect once without leaking listeners or opening duplicate connections.
+
+## SSR Safety And Browser-Global Guard Rules
+
+This project targets Next.js App Router with server-side rendering. The following rules apply to any code in `src/config/`, `src/services/`, or `src/components/providers/` that may be imported by a server component or executed during prerendering.
+
+**`window`, `localStorage`, `sessionStorage`, `navigator`, `document`** are browser-only globals. Accessing them at module initialisation time (outside a function body) will throw `ReferenceError` during SSR.
+
+### Required patterns
+
+| Situation | Correct pattern |
+| --- | --- |
+| Reading `localStorage` or `sessionStorage` in a service or slice | Wrap in `if (typeof window !== 'undefined')` |
+| Reading `window.location` | Call `getHorizonProxyUrl()` or wrap inline access in a function; never read at module scope |
+| Setting initial Redux state that depends on a browser global | Default to a static value (`false`, `null`, `''`); update via an action dispatched in `useEffect` after mount |
+| Using browser APIs in a provider component | Place all access inside `useEffect`; keep the component's module-level code free of browser globals |
+| Redirecting on 401 | `if (typeof window !== 'undefined') { window.location.href = '/auth/login'; }` |
+
+### Specific decisions
+
+- **`src/config/env.ts`** — `HORIZON_PROXY_URL` was removed from the frozen `env` object. Use `getHorizonProxyUrl()` (exported from the same file) whenever the full URL including origin is needed. The function is safe to call on both the server and the client.
+- **`src/store/slices/chatSlice.ts`** — `isOnline` initial state is `false`. The real value is set after mount by `setOnlineStatus` (dispatched by `OfflineIndicator` listening to browser `online`/`offline` events). Do not read `navigator.onLine` in slice initialState.
+- **`src/services/api.ts`** — all `localStorage`, `sessionStorage`, and `window.location` accesses are already wrapped in `typeof window !== 'undefined'` guards. The module-level singleton constructor is safe to execute on the server.
+- **`src/components/providers/`** — all provider files carry `"use client"` and place every browser-API call inside `useEffect`. Do not remove these directives or hoist side effects out of `useEffect`.
+
+## Malformed localStorage Payload Recovery
+
+Persisted Redux state (chat history, offline queue, conversation list, auth credentials) can be stale, from an older schema version, or physically corrupt (truncated write, storage quota exceeded mid-write, manual editing). The client must never crash on hydration because of a bad payload.
+
+### Recovery contract
+
+For every `localStorage` key the client reads and parses:
+
+1. **Parse failure** — catch the `SyntaxError`, call `logger.warn` with the key name only (never the raw value), call `localStorage.removeItem(<key>)`, and fall back to the declared empty default (`{}` for objects, `[]` for arrays).
+2. **Schema mismatch** — if `JSON.parse` succeeds but the result is the wrong JS type (e.g. an array where a plain object is expected, or vice versa), treat it identically to a parse failure: log, remove only the bad key, fall back to the empty default.
+3. **Scope** — only the key that failed is cleared. All other keys in `localStorage` are untouched.
+4. **Diagnostics** — `logger.warn` is used (not `console.error`). The logger redacts values automatically; the message contains the key name and a description of the failure but never the stored payload or any credential.
+
+### Keys and their expected schemas
+
+| `localStorage` key | Expected schema | Declared empty default | Where parsed |
+| --- | --- | --- | --- |
+| `chat_history` | Plain object `{ [conversationId]: ChatMessage[] }` | `{}` | `initializeChatHistory` (chatSlice) |
+| `conversations` | Array of `Conversation` objects | `[]` | `loadConversationsLocally`, `saveConversationLocally`, `deleteConversationLocally`, `addTag`, `removeTag` (chatSlice) |
+| `messageQueue` | Array of `{ id, query, timestamp }` | `[]` | `loadMessageQueue` (chatSlice) |
+| `user_data` | `User` object | unauthenticated state | `initializeAuth` (authSlice) |
+| `auth_token` | Raw string (no JSON parse) | `null` in-memory token | `loadTokenFromStorage` (ApiService) — already safe, no parse step |
+
+### `auth_token` and `user_data` interaction
+
+`initializeAuth` reads both keys together. If `auth_token` is present but `user_data` is missing or malformed, both keys are cleared and the app recovers to the unauthenticated default state, routing the user to `/auth/login`. No partial auth state is left in Redux.
+
+### Backend integration note
+
+These recovery paths are entirely client-side and require no backend changes. The backend is not notified when a key is cleared. On the next successful login or registration the keys are rewritten with fresh values.
+
+### Offline replay idempotency
+
+Messages persisted in `messageQueue` are replayed after a reconnect. `POST /query` accepts a `clientRequestId` field, and replay uses a stable key derived from the queued row's id (`replay_<queue entry id>`) via `src/utils/offlineReplayIdempotency.ts`. Retrying the same queued row therefore sends the same id, allowing the backend to deduplicate instead of producing a second agent answer. `src/services/__tests__/agentIdempotencyContract.test.ts` verifies the field is present in the request body and stable across repeated deliveries.
+
+**Backend contract limitation.** The client can only *offer* a stable idempotency key. Duplicate-free replay is guaranteed only if the backend actually deduplicates `clientRequestId` for `POST /query`. Until that behaviour is confirmed, the client does not claim a duplicate-free replay: it surfaces `OFFLINE_REPLAY_DEDUP_NOTICE`, which explains that replies may appear twice when the backend does not honour the key. No silent duplication is presented as success.

@@ -16,6 +16,7 @@ vi.mock('@/services/api', () => ({ default: api }));
 
 import AgentStatus, { capabilityNotice, formatUptime } from './AgentStatus';
 import { LOCAL_CAPABILITIES } from '@/services/agentService';
+import { CLIENT_VERSION } from '@/config/version';
 
 const status = {
   isOnline: true,
@@ -76,7 +77,8 @@ describe('AgentStatus capability states (#270)', () => {
     const now = Date.parse('2026-10-21T10:00:00Z');
     expect(capabilityNotice(result({ fetchedAt: '2026-10-21T09:00:00Z' }), now)).toMatch(/out of date/);
     expect(capabilityNotice(result({ fetchedAt: '2026-10-21T09:59:00Z' }), now)).toBeNull();
-
+  });
+});
 
 const unavailable: AgentStatusType = {
   isOnline: true,
@@ -109,6 +111,7 @@ describe('AgentStatus dashboard (#271)', () => {
 
     const metrics = await screen.findByTestId('agent-metrics');
     expect(metrics).toHaveTextContent('Version: Unavailable');
+    expect(screen.getByTestId('client-version')).toHaveTextContent(`Client version: ${CLIENT_VERSION}`);
     expect(metrics).toHaveTextContent('Uptime: Unavailable');
     expect(metrics).toHaveTextContent('Connections: Unavailable');
     expect(screen.getByText(/Protocol health is unavailable/)).toBeInTheDocument();

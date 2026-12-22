@@ -1,3 +1,6 @@
+
+import type React from "react";
+
 // User and Authentication Types
 export interface User {
   id: string;
@@ -9,7 +12,12 @@ export interface User {
   isFunded: boolean;
   tokenType: "XLM";
   authProvider: "email" | "google";
+  /** Authentication methods linked to the account, when supplied by the API. */
+  linkedAuthMethods?: Array<"password" | "google">;
   isEmailVerified: boolean;
+  role?: string;
+  roles?: string[];
+  permissions?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -75,13 +83,13 @@ export interface LoginRequest {
 }
 
 export interface RegisterResponse {
-  success: boolean;
+  success: true;
   message: string;
   data: {
     user: User;
     token: string;
     stellarAccount: StellarAccountInfo;
-    starknetAccount: StellarAccountInfo; // Alias for backward compatibility
+    starknetAccount: StellarAccountInfo;
     setupStatus: {
       funding: {
         success: boolean;
@@ -100,13 +108,13 @@ export interface RegisterResponse {
 }
 
 export interface LoginResponse {
-  success: boolean;
+  success: true;
   message: string;
   data: {
     user: User;
     token: string;
     stellarAccount: StellarAccountInfo;
-    starknetAccount: StellarAccountInfo; // Alias for backward compatibility
+    starknetAccount: StellarAccountInfo;
   };
 }
 
@@ -143,8 +151,7 @@ export interface Contact {
   id: string;
   name: string;
   address: string;
-  tokenType: TokenType;
-  tokenType: "XLM" | "STRK" | "USDC" | "USDT" | "BTC" | "ETH" | "AQUA";
+  tokenType: TokenType | "STRK";
   note?: string;
   createdAt: string;
   updatedAt: string;
@@ -155,26 +162,31 @@ export interface Contact {
   defaultMemo?: string;
   /** Memo type that accompanies defaultMemo. Ignored when defaultMemo is absent. */
   defaultMemoType?: ContactMemoType;
+  /** Optional alternate names used when searching for a saved contact. */
+  aliases?: string[];
+  /** Optional list of user-defined labels or tags attached to this contact (#639). */
+  labels?: string[];
 }
 
 export interface CreateContactRequest {
   name: string;
   address: string;
-  tokenType: TokenType;
-  tokenType: "XLM" | "USDC" | "USDT" | "BTC" | "ETH";
+  tokenType: TokenType | "STRK";
   defaultMemo?: string;
   defaultMemoType?: ContactMemoType;
-  tokenType: "XLM" | "STRK" | "USDC" | "USDT" | "BTC" | "ETH" | "AQUA";
   note?: string;
+  aliases?: string[];
+  labels?: string[];
 }
 
 export interface UpdateContactRequest {
   name?: string;
   address?: string;
-  tokenType?: TokenType;
-  tokenType?: "XLM" | "USDC" | "USDT" | "BTC" | "ETH";
+  tokenType?: TokenType | "STRK";
   defaultMemo?: string;
   defaultMemoType?: ContactMemoType;
+  note?: string;
+
 }
 
 /**
@@ -197,13 +209,11 @@ export interface ContactExportEnvelope {
   format: "chenpilot-contacts-v1";
   exportedAt: string;
   contacts: ContactExportRecord[];
-  tokenType?: "XLM" | "STRK" | "USDC" | "USDT" | "BTC" | "ETH" | "AQUA";
-  note?: string;
 }
 
 // Balance and Wallet Types
 export interface BalanceResponse {
-  success: boolean;
+  success: true;
   data: {
     hasBalance: boolean;
     balance: string;
@@ -242,8 +252,34 @@ export interface RemoveTrustlineRequest {
 }
 
 // Stellar Transaction Types
-export type TransactionDirection = 'incoming' | 'outgoing' | 'self' | 'unknown';
+export type TransactionDirection =
+  | "incoming"
+  | "outgoing"
+  | "self"
+  | "unknown";
 
+/**
+ * Operation types the transaction UI has a curated label for.
+ * Horizon may return additional operation types, so StellarOperation.type
+ * remains a plain string.
+ */
+export type StellarOperationType =
+  | "payment"
+  | "create_account"
+  | "account_merge"
+  | "manage_offer"
+  | "create_passive_offer"
+  | "set_options"
+  | "change_trust"
+  | "allow_trust"
+  | "account_created"
+  | "invoke_host_function"
+  | "bump_sequence"
+  | "ext_soroban_op";
+
+/**
+ * Identifies a Stellar asset and its canonical representation.
+ */
 export interface AssetIdentifier {
   code: string;
   issuer?: string;
@@ -254,7 +290,8 @@ export interface AssetIdentifier {
 
 export interface StellarOperation {
   id: string;
-  type: string; // e.g., 'payment', 'create_account', 'trust', etc.
+  /** Raw Horizon operation type. */
+  type: string;
   amount?: string;
   asset?: string;
   asset_code?: string;
@@ -264,6 +301,17 @@ export interface StellarOperation {
   to?: string;
   source_account: string;
   direction?: TransactionDirection;
+  starting_balance?: string;
+  limit?: string;
+  buying_asset_code?: string;
+  selling_asset_code?: string;
+  offer_id?: string;
+  account?: string;
+  trustor?: string;
+  authorize?: boolean;
+  bump?: string;
+  function_type?: string;
+  parameters?: Record<string, unknown>;
 }
 
 export interface StellarTransaction {
@@ -275,6 +323,7 @@ export interface StellarTransaction {
   fee_charged: string;
   operation_count: number;
   successful: boolean;
+  status?: 'success' | 'pending' | 'failed';
   operations: StellarOperation[];
   /**
    * Memo value attached to the transaction, as returned by Horizon.
@@ -291,21 +340,19 @@ export interface StellarTransaction {
 
 /**
  * Lifecycle of a wallet action.
- *
- * `pending` means the action was submitted but no authoritative data has
- * confirmed its outcome yet. Only authoritative ledger data may move an entry
- * to `confirmed`, and only an authoritative failure (or a definitive submission
- * rejection) may move it to `failed`.
  */
-export type TransactionLifecycleStatus = "pending" | "confirmed" | "failed";
+export type TransactionLifecycleStatus =
+  | "pending"
+  | "confirmed"
+  | "failed";
 
 export interface PendingTransactionConfirmation {
-  /** Normalized transaction hash — the stable reconciliation key. */
+  /** Normalized transaction hash used for reconciliation. */
   hash: string;
   /** Human-readable description of the wallet action. */
   label: string;
   status: TransactionLifecycleStatus;
-  /** ISO timestamp of the last status change for this entry. */
+  /** ISO timestamp of the last status change. */
   updatedAt: string;
 }
 
@@ -313,19 +360,12 @@ export interface TransactionHistory {
   transactions: StellarTransaction[];
   isLoading: boolean;
   error: string | null;
-  /** True while a newest-page refresh is in flight (background refresh). */
   isRefreshing: boolean;
-  /** Error from the most recent refresh attempt; existing history is preserved. */
   refreshError: string | null;
-  /** ISO timestamp of the last successful authoritative sync of the newest page. */
   lastUpdatedAt: string | null;
-  /** Cursor for the next (older) page, or null when there is no next page. */
   nextCursor: string | null;
-  /** True while an older page is being loaded. */
   isLoadingMore: boolean;
-  /** Error from the most recent older-page load; existing history is preserved. */
   loadMoreError: string | null;
-  /** Submitted transactions awaiting authoritative confirmation, keyed by hash. */
   pending: PendingTransactionConfirmation[];
 }
 
@@ -341,19 +381,8 @@ export interface TransactionSearchState {
 }
 
 // Agent Query Types
-export interface AgentQueryRequest {
-  userId: string;
-  query: string;
-}
-
-export interface AgentQueryResponse {
-  result: {
-    success: boolean;
-    data: string;
-    error?: string;
-    executionTrace?: ExecutionTrace;
-  };
-}
+// One definition of the agent query contract, shared with `@/types/agent` (#677, #680)
+export type { AgentQueryRequest, AgentQueryResponse } from "./agent";
 
 // Execution Trace Types
 export interface ExecutionTrace {
@@ -376,34 +405,50 @@ export interface ExecutionStep {
 
 // Chat and Message Types
 
-/** Discriminates between plain text and voice messages */
+/** Discriminates between plain text and voice messages. */
 export type MessageType = "text" | "voice";
+export type FeedbackRating = "up" | "down";
+
+export interface MessageFeedback {
+  rating: FeedbackRating;
+  comment?: string;
+  submittedAt: string;
+}
+
+/** Identifies who sent a chat message. */
+export type ChatMessageRole = "user" | "agent" | "system";
+
+/**
+ * A citation attached to an agent answer (#674). `url` is only set when it passed the safe link
+ * policy; otherwise the source is shown as unavailable instead of as a link.
+ */
+export interface SourceReference {
+  id: string;
+  title: string;
+  url: string | null;
+  snippet?: string;
+  status: "available" | "unavailable";
+  /** Why an unavailable source cannot be opened, when known. */
+  unavailableReason?: string;
+}
 
 export interface ChatMessage {
   id: string;
-  type: "user" | "agent" | "system";
-  /** 'text' (default) or 'voice' */
+  type: ChatMessageRole;
   messageType?: MessageType;
   content: string;
   timestamp: string;
+  /** Timestamp of the latest local edit; `timestamp` remains the original sent time. */
+  editedAt?: string;
   serverTimestamp?: number | string;
-  /** ID of the message this is a reply to (undefined for root messages) */
   parentId?: string;
-  /** Root message ID of the thread this message belongs to */
   threadId?: string;
-  /** Number of direct replies to this message (only tracked on root messages) */
   replyCount?: number;
-  /** Voice message fields — only present when messageType === 'voice' */
   voice?: {
-    /** Base64 data URL (e.g. "data:audio/webm;base64,...") stored for offline playback */
     audioUrl: string;
-    /** Recording duration in seconds */
     duration: number;
-    /** MIME type of the recorded audio (e.g. "audio/webm;codecs=opus") */
     mimeType: string;
-    /** Auto-generated transcript via Web Speech API (may be empty string) */
     transcript: string;
-    /** Approximate size of the audio data in bytes (before base64 encoding) */
     sizeBytes: number;
   };
   metadata?: {
@@ -418,6 +463,7 @@ export interface ChatMessage {
     asset?: string;
     requiresConfirmation?: boolean;
     executionTrace?: ExecutionTrace;
+    feedback?: MessageFeedback;
     rawData?: Record<string, unknown>;
     serverTimestamp?: number | string;
     clientTimestamp?: number | string;
@@ -431,6 +477,8 @@ export interface ChatMessage {
     errorKind?: "timeout" | "network" | "server" | "invalid_query" | "unauthenticated" | "unknown";
     /** Client request id / idempotency key of the query this reply belongs to (#274, #262). */
     requestId?: string;
+    /** Backend-provided citations for this reply, already validated (#674). */
+    sources?: SourceReference[];
     /** Whether a retry action is offered for this failed reply (#262). */
     retryable?: boolean;
     /** Original prompt, preserved so a retry resends exactly what the user typed (#262). */
@@ -441,16 +489,19 @@ export interface ChatMessage {
     stateChanging?: boolean;
     /** Outcome of the latest status check after a timeout (#274). */
     actionStatus?: "pending" | "completed" | "failed" | "unknown";
+    /** The backend reported this reply as cut off by an output limit (#677). */
+    truncated?: boolean;
+    /** Earlier and later answers to the same prompt, oldest first (#678). */
+    versions?: import("@/utils/responseVersions").ResponseVersion[];
+    /** Index into `versions` of the answer currently shown (#678). */
+    activeVersion?: number;
   };
 }
 
-/** Represents an open thread panel for a given root message */
+/** Represents an open thread panel for a root message. */
 export interface ThreadState {
-  /** ID of the root message whose thread is open */
   rootMessageId: string;
-  /** Flat list of reply messages in the thread */
   replies: ChatMessage[];
-  /** Whether the thread panel is typing an agent response */
   isTyping: boolean;
 }
 
@@ -486,6 +537,44 @@ export interface Conversation {
   tags?: string[];
   pinned?: boolean;
   pinnedAt?: string;
+  /** People and agents in the conversation, when the backend provides them (#671). */
+  participants?: ConversationParticipant[];
+  /** System events such as renames and membership changes (#672). */
+  activity?: ConversationActivityEvent[];
+  /** Source point for a locally created branch (#664). */
+  branchedFrom?: { conversationId: string; messageId: string };
+}
+
+/** Role of a conversation participant (#671). Unknown backend roles fall back to `member`. */
+export type ConversationParticipantRole = "owner" | "admin" | "member" | "viewer" | "agent";
+
+export interface ConversationParticipant {
+  id: string;
+  displayName: string;
+  role: ConversationParticipantRole;
+  joinedAt?: string;
+}
+
+/** Kind of system event shown in the activity timeline (#672). */
+export type ConversationActivityKind =
+  | "created"
+  | "renamed"
+  | "participant_added"
+  | "participant_removed"
+  | "role_changed";
+
+export interface ConversationActivityEvent {
+  id: string;
+  kind: ConversationActivityKind;
+  timestamp: string;
+  /** Who made the change, when known. */
+  actorName?: string;
+  /** Who the change applies to (membership and role events). */
+  subjectName?: string;
+  /** Previous value: old title or old role. */
+  from?: string;
+  /** New value: new title or new role. */
+  to?: string;
 }
 
 export interface ConversationTag {
@@ -519,6 +608,11 @@ export interface ApiError {
   message: string;
 }
 
+export interface BackendResponseValidationIssue {
+  path: string;
+  message: string;
+}
+
 export interface ApiSuccess<T> {
   success: true;
   data: T;
@@ -548,7 +642,13 @@ export interface FormField {
   type: "text" | "email" | "password" | "number" | "select";
   placeholder?: string;
   required?: boolean;
-  validation?: { required?: boolean; min?: number; max?: number; pattern?: string; message?: string };
+  validation?: {
+    required?: boolean;
+    min?: number;
+    max?: number;
+    pattern?: string;
+    message?: string;
+  };
   options?: { value: string; label: string }[];
 }
 
@@ -584,8 +684,10 @@ export interface TransactionFilters {
   type: string;
   asset: string;
   direction: string;
+  status: string;
   startDate: string;
   endDate: string;
+  accountAddress: string;
 }
 
 export interface AccountState {
@@ -630,6 +732,8 @@ export interface ContactsState {
     update: Record<string, string>;
     delete: Record<string, string>;
   };
+  /** Contacts optimistically removed pending backend confirmation (undo window). */
+  pendingDeletion: Contact[];
 }
 
 export interface ChatState {
@@ -649,9 +753,18 @@ export interface UIState {
 }
 
 export interface PresenceState {
-  users: { [userId: string]: { userId: string; userName: string; status: 'online' | 'away' | 'offline'; lastSeen: string; conversationId?: string } };
+  users: {
+    [userId: string]: {
+      userId: string;
+      userName: string;
+      status: "online" | "away" | "offline";
+      lastSeen: string;
+      conversationId?: string;
+    };
+  };
   onlineCount: number;
   awayCount: number;
+  offlineCount?: number;
 }
 
 export interface RootState {
@@ -673,9 +786,11 @@ export interface ButtonProps {
   onClick?: () => void;
   type?: "button" | "submit" | "reset";
   className?: string;
+  title?: string;
 }
 
-export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> {
+export interface InputProps
+  extends React.InputHTMLAttributes<HTMLInputElement> {
   label?: string;
   error?: string;
   helperText?: string;
@@ -688,9 +803,13 @@ export interface ModalProps {
   children: React.ReactNode;
   size?: "sm" | "md" | "lg" | "xl";
   className?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  onConfirm?: () => void;
+  danger?: boolean;
 }
 
-export interface CardProps {
+export interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
   title?: string;
   subtitle?: string;
   children: React.ReactNode;
@@ -711,7 +830,6 @@ export const SUPPORTED_ASSETS = ['XLM', 'USDC', 'USDT', 'BTC', 'ETH', 'AQUA'] as
 export type TokenType = typeof SUPPORTED_ASSETS[number];
 
 export type AuthProvider = "email" | "google";
-export type MessageType = "user" | "agent" | "system";
 export type NotificationType = "success" | "error" | "warning" | "info";
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "sm" | "md" | "lg";
@@ -764,7 +882,7 @@ export interface LiquidityRequest {
   sortOrder?: "asc" | "desc";
 }
 
-// === Audit Log Types ===
+// Audit Log Types
 export type AuditAction =
   | "user.login"
   | "user.logout"
@@ -836,6 +954,7 @@ export interface AuditLogsResponse {
     totalPages: number;
   };
   message?: string;
+  status?: number;
 }
 
 export interface AuditLogStats {
@@ -852,22 +971,24 @@ export interface SendPaymentRequest {
   recipientAddress: string;
   amount: string;
   tokenType: TokenType;
-  tokenType: 'XLM' | 'STRK' | 'USDC' | 'USDT' | 'BTC' | 'ETH' | 'AQUA';
   memo?: string;
-  memoType?: 'none' | 'text' | 'id' | 'hash';
-  recipientContactId?: string; // Optional reference to selected contact
+  memoType?: "none" | "text" | "id" | "hash";
+  recipientContactId?: string;
   idempotencyKey?: string;
+  fee?: string;
+  feeSource?: "estimated" | "confirmed";
 }
 
 export interface PaymentSubmissionResult {
-  status: 'pending' | 'submitted' | 'confirmed' | 'failed';
+  status: "pending" | "submitted" | "confirmed" | "failed";
   transactionHash?: string;
   transactionId?: string;
   message?: string;
 }
 
-export interface PaymentStatusResult extends Omit<PaymentSubmissionResult, 'status'> {
-  status: PaymentSubmissionResult['status'] | 'not_found';
+export interface PaymentStatusResult
+  extends Omit<PaymentSubmissionResult, "status"> {
+  status: PaymentSubmissionResult["status"] | "not_found";
 }
 
 export interface SendPaymentValidationResult {
@@ -882,7 +1003,6 @@ export interface ContactSelection {
   name: string;
   address: string;
   tokenType: TokenType;
-  tokenType: 'XLM' | 'STRK' | 'USDC' | 'USDT' | 'BTC' | 'ETH' | 'AQUA';
   note?: string;
   avatar?: string;
   isFavorite?: boolean;
@@ -900,7 +1020,7 @@ export interface ContactPickerState {
 }
 
 export interface ContactPickerProps {
-  contacts: Contact[];
+  contacts: Array<Contact | ContactSelection>;
   onSelect: (contact: ContactSelection) => void;
   onClose: () => void;
   isOpen: boolean;
@@ -922,9 +1042,18 @@ export interface PaymentFeeEstimate {
 }
 
 // Account Deployment Types
-export type DeploymentStep = 'auth' | 'funding' | 'deployment' | 'verification' | 'complete';
+export type DeploymentStep =
+  | "auth"
+  | "funding"
+  | "deployment"
+  | "verification"
+  | "complete";
 
-export type DeploymentStepStatus = 'pending' | 'in_progress' | 'completed' | 'failed';
+export type DeploymentStepStatus =
+  | "pending"
+  | "in_progress"
+  | "completed"
+  | "failed";
 
 export interface DeploymentStepInfo {
   id: DeploymentStep;
@@ -946,7 +1075,7 @@ export interface DeploymentProgress {
 }
 
 export interface DeploymentConfig {
-  network: 'testnet' | 'mainnet';
+  network: "testnet" | "mainnet";
   fundingAmount: string;
   autoDeploy: boolean;
 }

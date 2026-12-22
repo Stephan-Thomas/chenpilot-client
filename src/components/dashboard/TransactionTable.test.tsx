@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StellarTransaction, StellarOperation } from '@/types';
 
@@ -20,6 +20,16 @@ import TransactionTable, {
   formatAssetDisplay,
   formatAssetAmount,
 } from './TransactionTable';
+import { getTransactionExplorerUrl } from './TransactionDetailsDrawer';
+import {
+  paymentTransaction,
+  accountCreationTransaction,
+  trustTransaction,
+  unrecognizedOperationTransaction,
+  unlabeledOperationTransaction,
+  mixedOperationsTransaction,
+  transactionFixtures,
+} from '@/fixtures/transactionFixtures';
 
 const transactions: StellarTransaction[] = [
   {
@@ -67,6 +77,9 @@ describe('TransactionTable locale-aware formatting', () => {
     expect(screen.getByText('1,234,567.8900000 XLM')).toBeInTheDocument();
     expect(screen.getByText(/^Fee: 100\.0000000 XLM$/)).toBeInTheDocument();
     expect(screen.getByText(/May 15, 2026/)).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: `Copy full transaction hash ${transactions[0].hash}` }),
+    ).toHaveAttribute('title', transactions[0].hash);
   });
 
   it('re-renders amounts, fees and dates with the newly selected language', () => {
@@ -87,6 +100,91 @@ describe('TransactionTable locale-aware formatting', () => {
     expect(screen.queryByText(/May 15, 2026/)).not.toBeInTheDocument();
   });
 
+  it('groups transactions under one localized heading per UTC calendar day', () => {
+    const multipleDays = [
+      transactions[0],
+      {
+        ...transactions[0],
+        id: 'tx-2',
+        hash: 'G' + 'B'.repeat(55),
+        created_at: '2026-05-15T09:00:00Z',
+      },
+      {
+        ...transactions[0],
+        id: 'tx-3',
+        hash: 'G' + 'C'.repeat(55),
+        created_at: '2026-05-14T23:50:00Z',
+      },
+    ];
+
+    render(
+      <TransactionTable
+        {...baseProps}
+        transactions={multipleDays}
+        totalCount={multipleDays.length}
+      />,
+    );
+
+    const headings = screen.getAllByTestId('transaction-date-group');
+    expect(headings).toHaveLength(2);
+    expect(headings[0]).toHaveTextContent('Friday, May 15, 2026');
+    expect(headings[1]).toHaveTextContent('Thursday, May 14, 2026');
+  });
+
+  it('uses the selected date locale for group headings', () => {
+    appState.language = 'fr';
+    render(<TransactionTable {...baseProps} />);
+
+    expect(screen.getByTestId('transaction-date-group')).toHaveTextContent(
+      'vendredi 15 mai 2026',
+    );
+  });
+
+  it('uses the supplied timezone consistently when determining calendar days', () => {
+    const nearMidnight = [
+      { ...transactions[0], id: 'tx-utc-1', created_at: '2026-05-15T00:30:00Z' },
+      {
+        ...transactions[0],
+        id: 'tx-utc-2',
+        hash: 'G' + 'D'.repeat(55),
+        created_at: '2026-05-14T23:30:00Z',
+      },
+    ];
+
+    render(
+      <TransactionTable
+        {...baseProps}
+        transactions={nearMidnight}
+        totalCount={nearMidnight.length}
+        timeZone="America/Los_Angeles"
+      />,
+    );
+
+    const headings = screen.getAllByTestId('transaction-date-group');
+    expect(headings).toHaveLength(1);
+    expect(headings[0]).toHaveTextContent('Thursday, May 14, 2026');
+  });
+
+  it('keeps transactions with invalid timestamps visible in a safe fallback group', () => {
+    const invalidTimestamp = {
+      ...transactions[0],
+      id: 'tx-invalid-date',
+      created_at: 'not-a-date',
+    };
+
+    render(
+      <TransactionTable
+        {...baseProps}
+        transactions={[invalidTimestamp]}
+      />,
+    );
+
+    expect(screen.getByTestId('transaction-date-group')).toHaveTextContent(
+      'Date unavailable',
+    );
+    expect(screen.getByText('-')).toBeInTheDocument();
+  });
+
   it('preserves pagination display and callbacks', () => {
     render(<TransactionTable {...baseProps} totalCount={25} pageSize={10} />);
 
@@ -104,6 +202,41 @@ describe('Transaction Direction Classification & Amount Formatting', () => {
 
   beforeEach(() => {
     appState.language = 'en';
+  });
+
+  describe('Transaction details drawer', () => {
+    it('opens operation details when a transaction row is selected', () => {
+      render(<TransactionTable {...baseProps} />);
+
+      fireEvent.click(
+        screen.getByRole('button', { name: /View details for transaction/ }),
+      );
+
+      expect(screen.getByRole('dialog')).toHaveTextContent('Transaction details');
+      expect(screen.getByRole('dialog')).toHaveTextContent('Payment');
+      expect(screen.getByRole('dialog')).toHaveTextContent('1234567.89 XLM');
+    });
+
+    it('shows a safe empty state when a transaction has no operations', () => {
+      const emptyOperations = { ...transactions[0], operations: [], operation_count: 0 };
+      render(<TransactionTable {...baseProps} transactions={[emptyOperations]} />);
+      fireEvent.click(
+        screen.getByRole('button', { name: /View details for transaction/ }),
+      );
+
+      expect(screen.getByRole('dialog')).toHaveTextContent(
+        'No operation details are available.',
+      );
+    });
+
+    it('builds an explorer URL for the configured Stellar network', () => {
+      expect(getTransactionExplorerUrl('hash-1', 'mainnet')).toBe(
+        'https://stellar.expert/explorer/public/tx/hash-1',
+      );
+      expect(getTransactionExplorerUrl('hash-1', 'testnet')).toBe(
+        'https://stellar.expert/explorer/testnet/tx/hash-1',
+      );
+    });
   });
 
   describe('getOperationDirection', () => {
@@ -636,5 +769,65 @@ describe('TransactionTable - Asset Disambiguation & Canonical Identifiers', () =
 
       expect(screen.getByText('Network error fetching transactions')).toBeDefined();
     });
+  });
+});
+
+describe('Operation type fixtures (#245)', () => {
+  const renderFixtures = (fixtures: StellarTransaction[]) =>
+    render(
+      <TransactionTable
+        transactions={fixtures}
+        isLoading={false}
+        error={null}
+        currentPage={1}
+        pageSize={10}
+        totalCount={fixtures.length}
+        onPageChange={vi.fn()}
+        onPageSizeChange={vi.fn()}
+      />
+    );
+
+  beforeEach(() => {
+    appState.language = 'en';
+  });
+
+  it.each([
+    { label: 'Payment', transaction: paymentTransaction },
+    { label: 'Create Account', transaction: accountCreationTransaction },
+    { label: 'Change Trust', transaction: trustTransaction },
+  ])('renders the "$label" label for its operation variant', ({ label, transaction }) => {
+    renderFixtures([transaction]);
+
+    expect(screen.getByText(label)).toBeInTheDocument();
+    expect(screen.getByText('1 op')).toBeInTheDocument();
+  });
+
+  it('renders unrecognised operation types with their raw Horizon value', () => {
+    renderFixtures([unrecognizedOperationTransaction]);
+
+    expect(screen.getByText('manage_data')).toBeInTheDocument();
+  });
+
+  it('renders the generic Unknown label when the operation type is absent', () => {
+    renderFixtures([unlabeledOperationTransaction]);
+
+    expect(screen.getByText('Unknown')).toBeInTheDocument();
+  });
+
+  it('renders a mixed-operation row from its first operation and counts every operation', () => {
+    renderFixtures([mixedOperationsTransaction]);
+
+    expect(screen.getByText('Payment')).toBeInTheDocument();
+    expect(screen.getByText('3 ops')).toBeInTheDocument();
+  });
+
+  it('renders every fixture variant in one pass', () => {
+    const { container } = renderFixtures(transactionFixtures);
+
+    expect(container.querySelectorAll('tbody tr')).toHaveLength(transactionFixtures.length);
+    expect(screen.getByText('Create Account')).toBeInTheDocument();
+    expect(screen.getByText('Change Trust')).toBeInTheDocument();
+    expect(screen.getByText('manage_data')).toBeInTheDocument();
+    expect(screen.getByText('Unknown')).toBeInTheDocument();
   });
 });

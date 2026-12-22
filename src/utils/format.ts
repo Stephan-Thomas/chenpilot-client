@@ -1,4 +1,26 @@
 import { Language, getLocaleForLanguage } from '@/lib/i18n/i18n';
+import { readExplicitLocalePreference, getFormattingLocale } from '@/lib/i18n/localePreference';
+import type { ChatMessage } from '@/types';
+
+/**
+ * Resolve the BCP 47 locale for a formatting category. An explicit `locale`
+ * option wins, then the account's saved regional preference, then the locale
+ * derived from `language` (or 'en-US').
+ */
+function resolveFormatLocale(
+  kind: 'date' | 'time' | 'number',
+  options?: { locale?: string; language?: Language | string }
+): string {
+  if (options?.locale) return options.locale;
+  const saved = readExplicitLocalePreference()[kind];
+  if (saved) return saved;
+  return getLocaleForLanguage(options?.language);
+}
+
+/**
+ * Standard asset decimal precisions on Stellar and supported networks.
+ */
+export const PAYMENT_DRAFTS_STORAGE_KEY = "chenpilot_payment_drafts_v1";
 
 /**
  * Standard asset decimal precisions on Stellar and supported networks.
@@ -63,14 +85,14 @@ function formatExactDecimal(
       if (targetDecimals === 0) {
         const nextDigit = parseInt(cleanFrac[0], 10);
         if (nextDigit >= 5) {
-          cleanInt = (BigInt(cleanInt) + 1n).toString();
+          cleanInt = (BigInt(cleanInt) + BigInt(1)).toString();
         }
         cleanFrac = '';
       } else {
         const nextDigit = parseInt(cleanFrac[targetDecimals], 10);
         const truncatedFrac = cleanFrac.slice(0, targetDecimals);
         if (nextDigit >= 5) {
-          const combined = BigInt(cleanInt + truncatedFrac) + 1n;
+          const combined = BigInt(cleanInt + truncatedFrac) + BigInt(1);
           const combinedStr = combined.toString();
           const totalDigits = cleanInt.length + targetDecimals;
           const padded = combinedStr.padStart(totalDigits, '0');
@@ -174,7 +196,7 @@ export function formatTransactionAmount(
     }
   }
 
-  const locale = getLocaleForLanguage(options?.language || options?.locale);
+  const locale = resolveFormatLocale('number', options);
 
   // Determine target precision
   let targetDecimals = options?.decimals;
@@ -231,6 +253,60 @@ export function formatTransactionFee(
 }
 
 /**
+ * Return a stable calendar-day key for a transaction timestamp.
+ *
+ * The key is built from calendar parts in the same timezone used by the
+ * transaction table. It is deliberately independent of the display locale so
+ * locale changes never alter grouping identity.
+ */
+export function getTransactionCalendarDateKey(
+  date: string | Date | number | null | undefined,
+  timeZone: string = "UTC",
+): string | null {
+  if (date === null || date === undefined || date === "") return null;
+
+  const dateObj = typeof date === "string" || typeof date === "number" ? new Date(date) : date;
+  if (Number.isNaN(dateObj.getTime())) return null;
+
+  const parts = new Intl.DateTimeFormat("en-US", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    timeZone,
+  }).formatToParts(dateObj);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const year = values.year;
+  const month = values.month;
+  const day = values.day;
+
+  if (!year || !month || !day) return null;
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Format a transaction date-group heading with the user's date locale and the
+ * same UTC-by-default timezone policy as individual transaction timestamps.
+ */
+export function formatTransactionDateGroupHeading(
+  date: string | Date | number | null | undefined,
+  options?: FormatDateOptions,
+): string {
+  if (date === null || date === undefined || date === "") return "Date unavailable";
+
+  const dateObj = typeof date === "string" || typeof date === "number" ? new Date(date) : date;
+  if (Number.isNaN(dateObj.getTime())) return "Date unavailable";
+
+  const locale = resolveFormatLocale("date", options);
+  return new Intl.DateTimeFormat(locale, {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    timeZone: options?.timeZone || "UTC",
+  }).format(dateObj);
+}
+
+/**
  * Format a transaction timestamp using the application's selected locale and consistent UTC timezone.
  *
  * @param date - Date object, ISO 8601 string, or timestamp.
@@ -250,7 +326,7 @@ export function formatTransactionDate(
     return '-';
   }
 
-  const locale = getLocaleForLanguage(options?.language || options?.locale);
+  const locale = resolveFormatLocale('date', options);
 
   const defaultOptions: Intl.DateTimeFormatOptions = {
     year: 'numeric',
@@ -279,7 +355,7 @@ export function formatTransactionDate(
  * @returns Formatted address string
  */
 export function formatAddress(address: string, startChars: number = 6, endChars: number = 4): string {
-  if (!address || address.length < startChars + endChars) {
+  if (!address || address.length <= startChars + endChars) {
     return address;
   }
   return `${address.slice(0, startChars)}...${address.slice(-endChars)}`;
@@ -351,7 +427,7 @@ export function formatLargeNumber(num: number, decimals: number = 1): string {
  */
 export function formatDate(date: string | Date, options?: Intl.DateTimeFormatOptions): string {
   const dateObj = typeof date === 'string' ? new Date(date) : date;
-  
+
   const defaultOptions: Intl.DateTimeFormatOptions = {
     year: 'numeric',
     month: 'short',
@@ -360,7 +436,7 @@ export function formatDate(date: string | Date, options?: Intl.DateTimeFormatOpt
     minute: '2-digit',
   };
 
-  return dateObj.toLocaleDateString('en-US', { ...defaultOptions, ...options });
+  return dateObj.toLocaleDateString(getFormattingLocale('date'), { ...defaultOptions, ...options });
 }
 
 /**
@@ -408,7 +484,7 @@ export function formatRelativeTime(date: string | Date, now: Date = new Date()):
  */
 export function formatExactTime(
   date: string | Date,
-  locale: string = 'en-US',
+  locale: string = getFormattingLocale('date'),
 ): { iso: string; label: string } {
   const dateObj = typeof date === 'string' ? new Date(date) : date;
   const iso = dateObj.toISOString();
@@ -513,79 +589,262 @@ export function truncateText(text: string, maxLength: number, suffix: string = '
   if (text.length <= maxLength) {
     return text;
   }
-  return text.slice(0, maxLength - suffix.length) + suffix;
+  const keep = maxLength - suffix.length;
+  const sliced = text.slice(0, keep);
+  // Prefer breaking at the last word boundary inside the window so the suffix
+  // does not split a word when a space is available.
+  const lastSpace = sliced.lastIndexOf(' ');
+  const body = lastSpace > 0 ? sliced.slice(0, lastSpace + 1) : sliced;
+  return body + suffix;
 }
 
-export const CHAT_DRAFTS_STORAGE_KEY = "chat_drafts_v1";
-export const CHAT_DRAFT_LIMIT = 20;
+// ─── Chat message timestamp helpers (Issue #101) ─────────────────────────────
 
-export interface StoredChatDraft {
+/**
+ * Format a chat message timestamp as a relative label with the absolute time
+ * exposed via a `title` attribute string.
+ *
+ * Labels:
+ *   < 1 min  → "just now"
+ *   < 60 min → "Xm ago"
+ *   < 24 h   → "Xh ago"
+ *   < 7 days → weekday name ("Monday")
+ *   otherwise → short date ("Jan 3")
+ *
+ * @returns `{ relative, absolute }` — `absolute` is a locale time string
+ *          suitable for a `title` / `aria-label` attribute.
+ */
+export function formatMessageTimestamp(
+  timestamp: string | Date | null | undefined,
+): { relative: string; absolute: string } {
+  const FALLBACK = { relative: '', absolute: '' };
+
+  if (!timestamp) return FALLBACK;
+
+  let dateObj: Date;
+  try {
+    dateObj = typeof timestamp === 'string' ? new Date(timestamp) : timestamp;
+    if (isNaN(dateObj.getTime())) return FALLBACK;
+  } catch {
+    return FALLBACK;
+  }
+
+  const absolute = dateObj.toLocaleTimeString('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+
+  const now = new Date();
+  const diffMs = now.getTime() - dateObj.getTime();
+  const diffSec = Math.floor(diffMs / 1000);
+  const diffMin = Math.floor(diffSec / 60);
+  const diffHour = Math.floor(diffMin / 60);
+  const diffDay = Math.floor(diffHour / 24);
+
+  let relative: string;
+
+  if (diffSec < 60) {
+    relative = 'just now';
+  } else if (diffMin < 60) {
+    relative = `${diffMin}m ago`;
+  } else if (diffHour < 24) {
+    relative = `${diffHour}h ago`;
+  } else if (diffDay < 7) {
+    relative = dateObj.toLocaleDateString('en-US', { weekday: 'long' });
+  } else {
+    relative = dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  }
+
+  return { relative, absolute };
+}
+
+/**
+ * Return a day-separator label for a given date:
+ *   • same calendar day as `now` → "Today"
+ *   • one calendar day before    → "Yesterday"
+ *   • otherwise                  → "Weekday, Mon D" (e.g. "Monday, Oct 19")
+ */
+export function getDaySeparatorLabel(
+  date: Date,
+  now: Date = new Date(),
+): string {
+  const startOfDay = (d: Date) =>
+    new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+
+  const dayDiff =
+    Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000);
+
+  if (dayDiff === 0) return 'Today';
+  if (dayDiff === 1) return 'Yesterday';
+
+  return date.toLocaleDateString('en-US', {
+    weekday: 'long',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+/**
+ * Group an array of chat messages into day buckets.
+ * Each bucket has a `separatorLabel` (Today / Yesterday / full date) and
+ * the messages that belong to that calendar day, preserving their order.
+ *
+ * Messages with invalid or missing timestamps are placed in an "Unknown"
+ * bucket so they never break rendering.
+ */
+export function groupMessagesByDay<T extends { timestamp?: string | null }>(
+  messages: T[],
+  now: Date = new Date(),
+): Array<{ separatorLabel: string; messages: T[] }> {
+  const buckets = new Map<string, T[]>();
+
+  for (const msg of messages) {
+    let label = 'Unknown';
+
+    if (msg.timestamp) {
+      try {
+        const d = new Date(msg.timestamp);
+        if (!isNaN(d.getTime())) {
+          label = getDaySeparatorLabel(d, now);
+        }
+      } catch {
+        // leave label as 'Unknown'
+      }
+    }
+
+    if (!buckets.has(label)) buckets.set(label, []);
+    buckets.get(label)!.push(msg);
+  }
+
+  return Array.from(buckets.entries()).map(([separatorLabel, msgs]) => ({
+    separatorLabel,
+    messages: msgs,
+  }));
+}
+
+export const CHAT_DRAFTS_STORAGE_KEY = 'chat_drafts';
+const MAX_CHAT_DRAFTS = 20;
+const MAX_CHAT_DRAFT_HISTORY = 10;
+
+export interface ChatDraftSnapshot {
   text: string;
   updatedAt: number;
 }
 
-export type ChatDraftMap = Record<string, StoredChatDraft>;
+export interface ChatDraftEntry extends ChatDraftSnapshot {
+  history?: ChatDraftSnapshot[];
+}
 
-function isStoredChatDraft(value: unknown): value is StoredChatDraft {
-  if (!value || typeof value !== "object") return false;
-  const draft = value as { text?: unknown; updatedAt?: unknown };
-  return typeof draft.text === "string" && typeof draft.updatedAt === "number";
+export type ChatDraftMap = Record<string, ChatDraftEntry>;
+
+function isChatDraftSnapshot(value: unknown): value is ChatDraftSnapshot {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as ChatDraftSnapshot).text === 'string' &&
+    typeof (value as ChatDraftSnapshot).updatedAt === 'number'
+  );
 }
 
 export function readChatDrafts(): ChatDraftMap {
-  if (typeof window === "undefined") return {};
+  if (typeof window === 'undefined') return {};
   try {
-    const raw = localStorage.getItem(CHAT_DRAFTS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(CHAT_DRAFTS_STORAGE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const drafts: ChatDraftMap = {};
-    for (const [id, value] of Object.entries(parsed)) {
-      if (isStoredChatDraft(value)) drafts[id] = value;
-    }
-    return drafts;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+
+    return Object.fromEntries(
+      Object.entries(parsed).flatMap(([conversationId, value]) => {
+        if (!isChatDraftSnapshot(value)) return [];
+        const history = Array.isArray(value.history)
+          ? value.history.filter(isChatDraftSnapshot).slice(-MAX_CHAT_DRAFT_HISTORY)
+          : undefined;
+        return [[conversationId, { ...value, ...(history?.length ? { history } : {}) }]];
+      }),
+    );
   } catch {
     return {};
   }
 }
 
-export function pruneChatDrafts(
-  drafts: ChatDraftMap,
-  activeId?: string | null,
-  limit: number = CHAT_DRAFT_LIMIT,
-): ChatDraftMap {
-  const recent = Object.entries(drafts)
-    .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
-    .slice(0, limit);
-  const kept = Object.fromEntries(recent) as ChatDraftMap;
-  if (activeId && drafts[activeId] && !kept[activeId]) {
-    kept[activeId] = drafts[activeId];
+function writeChatDrafts(drafts: ChatDraftMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CHAT_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+  } catch {
+    // Storage can be unavailable or full; keep the composer usable.
   }
-  return kept;
 }
 
-export function writeChatDrafts(drafts: ChatDraftMap): void {
-  if (typeof window === "undefined") return;
-  localStorage.setItem(CHAT_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+export function pruneChatDrafts(drafts: ChatDraftMap, activeConversationId?: string | null): ChatDraftMap {
+  const recent = Object.entries(drafts)
+    .sort(([, left], [, right]) => right.updatedAt - left.updatedAt)
+    .slice(0, MAX_CHAT_DRAFTS);
+  const pruned = Object.fromEntries(recent);
+  if (activeConversationId && drafts[activeConversationId]) {
+    pruned[activeConversationId] = drafts[activeConversationId];
+  }
+  return pruned;
 }
 
 export function getChatDraft(conversationId: string): string {
-  return readChatDrafts()[conversationId]?.text ?? "";
+  return readChatDrafts()[conversationId]?.text ?? '';
 }
 
-export function setChatDraft(conversationId: string, text: string, now: number = Date.now()): void {
+export function getChatDraftHistory(conversationId: string): ChatDraftSnapshot[] {
+  return readChatDrafts()[conversationId]?.history ?? [];
+}
+
+export function setChatDraft(conversationId: string, text: string, updatedAt = Date.now()): void {
+  if (!conversationId) return;
   const drafts = readChatDrafts();
   if (!text) {
-    delete drafts[conversationId];
-  } else {
-    drafts[conversationId] = { text, updatedAt: now };
+    clearChatDraft(conversationId);
+    return;
   }
+  drafts[conversationId] = { ...drafts[conversationId], text, updatedAt };
+  writeChatDrafts(pruneChatDrafts(drafts, conversationId));
+}
+
+export function archiveChatDraft(conversationId: string, text: string, updatedAt = Date.now()): void {
+  if (!conversationId || !text.trim()) return;
+  const drafts = readChatDrafts();
+  const draft = drafts[conversationId] ?? { text: '', updatedAt };
+  const history = draft.history ?? [];
+  if (history.at(-1)?.text === text) return;
+  drafts[conversationId] = {
+    ...draft,
+    history: [...history, { text, updatedAt }].slice(-MAX_CHAT_DRAFT_HISTORY),
+  };
   writeChatDrafts(pruneChatDrafts(drafts, conversationId));
 }
 
 export function clearChatDraft(conversationId: string): void {
+  if (!conversationId) return;
   const drafts = readChatDrafts();
-  if (!(conversationId in drafts)) return;
-  delete drafts[conversationId];
+  const draft = drafts[conversationId];
+  if (!draft) return;
+  if (draft.history?.length) {
+    drafts[conversationId] = { ...draft, text: '', updatedAt: Date.now() };
+  } else {
+    delete drafts[conversationId];
+  }
+  writeChatDrafts(drafts);
+}
+
+export function clearChatDraftHistory(conversationId: string): void {
+  if (!conversationId) return;
+  const drafts = readChatDrafts();
+  const draft = drafts[conversationId];
+  if (!draft) return;
+  if (draft.text) {
+    const current = { ...draft };
+    delete current.history;
+    drafts[conversationId] = current;
+  } else {
+    delete drafts[conversationId];
+  }
   writeChatDrafts(drafts);
 }

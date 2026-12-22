@@ -1,440 +1,197 @@
-'use client';
+"use client";
 
-import React, { useState, useEffect, useCallback } from 'react';
-import { useAppDispatch, useAppSelector } from '@/store';
-import {
-  fetchTrustlines,
-  addAccountTrustline,
-  removeAccountTrustline,
-} from '@/store/slices/accountSlice';
-import { Trustline } from '@/types';
-import { Card } from '@/components/ui/Card';
-import { Button } from '@/components/ui/Button';
-import { Input } from '@/components/ui/Input';
-import {
-  ShieldCheck,
-  Plus,
-  Trash2,
-  RefreshCw,
-  Copy,
-  Check,
-  AlertTriangle,
-  AlertCircle,
-  Coins,
-  Info,
-} from 'lucide-react';
-import { formatAddress } from '@/utils/format';
-import toast from 'react-hot-toast';
+import React, { useEffect, useMemo, useState } from "react";
+import { ExternalLink, Info, RefreshCw } from "lucide-react";
+import { useAppDispatch, useAppSelector } from "@/store";
+import { addAccountTrustline, fetchTrustlines, removeAccountTrustline } from "@/store/slices/accountSlice";
+import { TrustlineRemovalExplanation } from "@/components/wallet/TrustlineRemovalExplanation";
+import { getStellarNetwork } from "@/config/stellarNetwork";
+import { getAssetMetadataKey, readAssetMetadataSnapshots, refreshAssetMetadata, type AssetMetadataSnapshot } from "@/utils/assetMetadata";
+import { readAssetUserGroups, saveAssetUserGroup, type AssetGroupMode } from "@/utils/assetGrouping";
 
-interface TrustlinesPanelProps {
-  className?: string;
+export interface TrustlineItem {
+  assetCode: string;
+  issuer: string;
+  assetIssuer?: string;
+  balance: string;
+  limit?: string;
 }
 
-// Common verified Stellar anchor assets for quick addition
+export interface TrustlinesPanelProps {
+  trustlines?: TrustlineItem[];
+  onRemoveTrustline?: (assetCode: string) => void;
+}
+
 const POPULAR_ASSETS = [
-  {
-    code: 'USDC',
-    issuer: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
-    name: 'USD Coin (Centre)',
-  },
-  {
-    code: 'EURC',
-    issuer: 'GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDZOHOS3UWNLNQUR2U2',
-    name: 'Euro Coin (Circle)',
-  },
-  {
-    code: 'AQUA',
-    issuer: 'GBNZILSTVQZ4R7IKQDGHYGY2QXL5QOFQDUGSNsQUETOTROODBIQUMGHA',
-    name: 'Aquarius',
-  },
+  { code: "USDC", issuer: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN", name: "USD Coin (Centre)" },
+  { code: "EURC", issuer: "GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDZOHOS3UWNLNQUR2U2", name: "Euro Coin (Circle)" },
+  { code: "AQUA", issuer: "GBNZILSTVQZ4R7IKQDGHYGY2QXL5QOFQDUGSNsQUETOTROODBIQUMGHA", name: "Aquarius" },
 ];
 
-export const TrustlinesPanel: React.FC<TrustlinesPanelProps> = ({ className = '' }) => {
+function formatRefreshed(value?: string): string {
+  if (!value) return "Never refreshed";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Never refreshed" : `Refreshed ${date.toLocaleString()}`;
+}
+
+export function TrustlinesPanel({ trustlines: trustlineProp, onRemoveTrustline }: TrustlinesPanelProps) {
   const dispatch = useAppDispatch();
-  const { user } = useAppSelector((state) => state.auth);
-  const { status, trustlines = [], isLoadingTrustlines, trustlinesError } = useAppSelector(
-    (state) => state.account
-  );
+  const account = useAppSelector((state) => state.account);
+  const auth = useAppSelector((state) => state.auth);
+  const publicKey = account.status?.publicKey || account.status?.address || auth.user?.publicKey || auth.user?.address;
+  const trustlines = trustlineProp ?? account.trustlines.map((item) => ({ assetCode: item.assetCode, assetIssuer: item.assetIssuer, issuer: item.assetIssuer, balance: item.balance, limit: item.limit }));
 
-  const publicKey =
-    status?.publicKey || status?.address || user?.publicKey || user?.address || '';
-
-  const [assetCode, setAssetCode] = useState('');
-  const [assetIssuer, setAssetIssuer] = useState('');
-  const [limit, setLimit] = useState('');
-  const [isAdding, setIsAdding] = useState(false);
-  const [removingAsset, setRemovingAsset] = useState<string | null>(null);
-  const [copiedIssuer, setCopiedIssuer] = useState<string | null>(null);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [warningMessage, setWarningMessage] = useState<string | null>(null);
-
-  const loadTrustlines = useCallback(async () => {
-    if (!publicKey) return;
-    try {
-      await dispatch(fetchTrustlines(publicKey)).unwrap();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err || 'Failed to fetch trustlines');
-      toast.error(msg);
-    }
-  }, [dispatch, publicKey]);
+  const [groupMode, setGroupMode] = useState<AssetGroupMode>("none");
+  const [userGroups, setUserGroups] = useState<Record<string, string>>({});
+  const [snapshots, setSnapshots] = useState<Record<string, AssetMetadataSnapshot>>({});
+  const [categoryDrafts, setCategoryDrafts] = useState<Record<string, string>>({});
+  const [hidden, setHidden] = useState<string[]>([]);
+  const [hideZeroBalances, setHideZeroBalances] = useState(false);
+  const [details, setDetails] = useState<TrustlineItem | null>(null);
+  const [selectedForRemoval, setSelectedForRemoval] = useState<TrustlineItem | null>(null);
+  const [assetCode, setAssetCode] = useState("");
+  const [issuer, setIssuer] = useState("");
+  const [formError, setFormError] = useState("");
 
   useEffect(() => {
-    if (publicKey) {
-      loadTrustlines();
-    }
-  }, [publicKey, loadTrustlines]);
+    setUserGroups(readAssetUserGroups());
+    setSnapshots(readAssetMetadataSnapshots());
+    try { setHidden(JSON.parse(localStorage.getItem("hidden-wallet-assets") ?? "[]")); } catch { setHidden([]); }
+    setHideZeroBalances(localStorage.getItem("hide-zero-wallet-assets") === "true");
+  }, []);
 
-  const handleCopy = (text: string, id: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedIssuer(id);
-    toast.success('Issuer address copied');
-    setTimeout(() => setCopiedIssuer(null), 2000);
+  useEffect(() => {
+    if (publicKey) void dispatch(fetchTrustlines(publicKey));
+  }, [dispatch, publicKey]);
+
+  const visibleTrustlines = hideZeroBalances
+    ? trustlines.filter((item) => Number(item.balance) !== 0)
+    : trustlines;
+  const grouped = useMemo(() => {
+    const groups = new Map<string, TrustlineItem[]>();
+    visibleTrustlines.forEach((item) => {
+      const issuerAddress = item.assetIssuer ?? item.issuer;
+      const key = getAssetMetadataKey(item.assetCode, issuerAddress);
+      const label = groupMode === "issuer" ? `Issuer ${issuerAddress.slice(0, 8)}…` : groupMode === "category" ? userGroups[key] || "Uncategorized" : "All assets";
+      groups.set(label, [...(groups.get(label) ?? []), item]);
+    });
+    return [...groups.entries()];
+  }, [groupMode, visibleTrustlines, userGroups]);
+
+  const refresh = (item: TrustlineItem) => {
+    const issuerAddress = item.assetIssuer ?? item.issuer;
+    const snapshot = refreshAssetMetadata(item.assetCode, issuerAddress);
+    setSnapshots((current) => ({ ...current, [getAssetMetadataKey(item.assetCode, issuerAddress)]: snapshot }));
   };
 
-  const handleApplyPreset = (code: string, issuer: string) => {
-    setAssetCode(code);
-    setAssetIssuer(issuer);
-    setFormError(null);
+  const hideAsset = (item: TrustlineItem) => {
+    const issuerAddress = item.assetIssuer ?? item.issuer;
+    const key = `${item.assetCode}:${issuerAddress}`;
+    const next = [...hidden, key];
+    setHidden(next);
+    localStorage.setItem("hidden-wallet-assets", JSON.stringify(next));
   };
 
-  const handleAddTrustline = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormError(null);
-    setWarningMessage(null);
-
-    const cleanCode = assetCode.trim().toUpperCase();
-    const cleanIssuer = assetIssuer.trim();
-    const cleanLimit = limit.trim();
-
-    if (!cleanCode || cleanCode.length > 12) {
-      setFormError('Asset code must be between 1 and 12 alphanumeric characters.');
-      return;
-    }
-    if (!/^[A-Za-z0-9]+$/.test(cleanCode)) {
-      setFormError('Asset code may only contain alphanumeric characters.');
-      return;
-    }
-    if (!cleanIssuer || !cleanIssuer.startsWith('G') || cleanIssuer.length !== 56) {
-      setFormError('Invalid Stellar issuer public key. Must start with "G" and be 56 characters.');
-      return;
-    }
-
-    // Check if trustline already exists
-    const existing = trustlines.find(
-      (t) => t.assetCode.toUpperCase() === cleanCode && t.assetIssuer === cleanIssuer
-    );
-    if (existing) {
-      setFormError(`A trustline for ${cleanCode} with this issuer already exists.`);
-      return;
-    }
-
-    try {
-      setIsAdding(true);
-      await dispatch(
-        addAccountTrustline({
-          publicKey,
-          data: {
-            assetCode: cleanCode,
-            assetIssuer: cleanIssuer,
-            limit: cleanLimit || undefined,
-          },
-        })
-      ).unwrap();
-
-      toast.success(`Trustline for ${cleanCode} added successfully!`);
-      setAssetCode('');
-      setAssetIssuer('');
-      setLimit('');
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err || 'Failed to add trustline.');
-      setFormError(msg);
-      toast.error(msg);
-    } finally {
-      setIsAdding(false);
-    }
+  const showAsset = (item: TrustlineItem) => {
+    const issuerAddress = item.assetIssuer ?? item.issuer;
+    const key = `${item.assetCode}:${issuerAddress}`;
+    const next = hidden.filter((entry) => entry !== key);
+    setHidden(next);
+    localStorage.setItem("hidden-wallet-assets", JSON.stringify(next));
   };
 
-  const handleRemoveTrustline = async (item: Trustline) => {
-    setFormError(null);
-    setWarningMessage(null);
-
-    const balanceNum = parseFloat(item.balance || '0');
-    if (balanceNum > 0) {
-      const warning = `Cannot remove trustline for ${item.assetCode}: you have a remaining balance of ${item.balance} ${item.assetCode}. Transfer or burn this balance first.`;
-      setWarningMessage(warning);
-      toast.error(warning);
+  const submitTrustline = async () => {
+    const code = assetCode.trim().toUpperCase();
+    const issuerAddress = issuer.trim();
+    if (!/^G[A-Z0-9]{55}$/.test(issuerAddress)) {
+      setFormError("Invalid Stellar issuer public key.");
       return;
     }
-
-    const key = `${item.assetCode}-${item.assetIssuer}`;
-    try {
-      setRemovingAsset(key);
-      await dispatch(
-        removeAccountTrustline({
-          publicKey,
-          assetCode: item.assetCode,
-          assetIssuer: item.assetIssuer,
-        })
-      ).unwrap();
-      toast.success(`Trustline for ${item.assetCode} removed.`);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err || 'Failed to remove trustline.');
-      setFormError(msg);
-      toast.error(msg);
-    } finally {
-      setRemovingAsset(null);
+    if (!/^[A-Z0-9]{1,12}$/.test(code)) {
+      setFormError("Invalid Stellar asset code.");
+      return;
     }
+    if (!publicKey) {
+      setFormError("No active wallet account is available.");
+      return;
+    }
+    setFormError("");
+    await dispatch(addAccountTrustline({ publicKey, data: { assetCode: code, assetIssuer: issuerAddress, limit: "100000000" } }));
+  };
+
+  const removeTrustline = (item: TrustlineItem) => {
+    onRemoveTrustline?.(item.assetCode);
+  };
+
+  const getExplorerUrl = (item: TrustlineItem) => {
+    const issuerAddress = item.assetIssuer ?? item.issuer;
+    const network = getStellarNetwork() === "testnet" ? "testnet" : "public";
+    return `https://stellar.expert/explorer/${network}/asset/${encodeURIComponent(item.assetCode)}-${encodeURIComponent(issuerAddress)}`;
   };
 
   return (
-    <Card className={`p-6 border border-white/10 bg-slate-900/60 backdrop-blur-md rounded-2xl shadow-xl ${className}`}>
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-5 border-b border-white/10 gap-3">
-        <div className="flex items-center space-x-3">
-          <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-400">
-            <ShieldCheck className="h-5 w-5" />
-          </div>
-          <div>
-            <div className="flex items-center space-x-2">
-              <h3 className="text-lg font-semibold text-white tracking-tight">Asset Trustlines</h3>
-              <span className="px-2 py-0.5 text-xs font-medium rounded-full bg-slate-800 text-slate-300 border border-slate-700">
-                {trustlines.length}
-              </span>
-            </div>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Hold, send, and receive custom Stellar tokens (SEP-0041 / Horizon)
-            </p>
-          </div>
+    <div className="rounded-xl border border-gray-800 bg-gray-900/40 p-5 text-gray-100 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h3 className="text-lg font-semibold text-gray-100">Asset Trustlines</h3>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-xs text-gray-400">
+            <input
+              type="checkbox"
+              checked={hideZeroBalances}
+              onChange={(event) => {
+                setHideZeroBalances(event.target.checked);
+                localStorage.setItem("hide-zero-wallet-assets", String(event.target.checked));
+              }}
+              className="h-4 w-4"
+            />
+            Hide zero-balance assets
+          </label>
+          <label className="text-xs text-gray-400">Group assets<select aria-label="Group assets" value={groupMode} onChange={(event) => setGroupMode(event.target.value as AssetGroupMode)} className="ml-2 rounded border border-gray-700 bg-gray-900 px-2 py-1 text-white"><option value="none">No grouping</option><option value="issuer">By issuer</option><option value="category">By my category</option></select></label>
         </div>
-
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={loadTrustlines}
-          disabled={isLoadingTrustlines}
-          className="text-slate-300 hover:text-white self-start sm:self-auto border border-white/10 bg-white/5"
-        >
-          <RefreshCw
-            className={`h-4 w-4 mr-1.5 text-cyan-400 ${
-              isLoadingTrustlines ? 'animate-spin' : ''
-            }`}
-          />
-          Sync
-        </Button>
       </div>
 
-      {/* Warnings & Errors */}
-      {warningMessage && (
-        <div className="mt-4 p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs text-amber-300 flex items-start space-x-2.5">
-          <AlertTriangle className="h-4 w-4 flex-shrink-0 mt-0.5 text-amber-400" />
-          <div className="flex-1">
-            <span className="font-semibold">Balance detected: </span>
-            {warningMessage}
-          </div>
-          <button
-            onClick={() => setWarningMessage(null)}
-            className="text-amber-400 hover:text-white font-bold ml-2 text-sm"
-          >
-            ×
-          </button>
-        </div>
-      )}
+      <div className="mt-4 flex flex-wrap gap-2">
+        {POPULAR_ASSETS.map((item) => <button key={item.code} type="button" onClick={() => { setAssetCode(item.code); setIssuer(item.issuer); }} className="rounded-full border border-gray-700 px-3 py-1 text-xs text-gray-300 hover:text-white">{item.name}</button>)}
+      </div>
 
-      {(formError || trustlinesError) && (
-        <div className="mt-4 p-3.5 bg-red-500/10 border border-red-500/30 rounded-xl text-xs text-red-300 flex items-start space-x-2.5">
-          <AlertCircle className="h-4 w-4 flex-shrink-0 mt-0.5 text-red-400" />
-          <div className="flex-1">{formError || trustlinesError}</div>
-          <button
-            onClick={() => setFormError(null)}
-            className="text-red-400 hover:text-white font-bold ml-2 text-sm"
-          >
-            ×
-          </button>
-        </div>
-      )}
+      <div className="mt-4 grid gap-3 md:grid-cols-[1fr_1fr_auto]">
+        <input aria-label="Asset code" placeholder="Asset Code (e.g. USDC)" value={assetCode} onChange={(event) => setAssetCode(event.target.value)} className="rounded border border-gray-700 bg-gray-950 px-3 py-2 text-sm text-white" />
+        <input aria-label="Issuer public address" placeholder="Issuer Public Address (G... 56 characters)" value={issuer} onChange={(event) => setIssuer(event.target.value)} className="rounded border border-gray-700 bg-gray-950 px-3 py-2 font-mono text-sm text-white" />
+        <button type="button" onClick={() => void submitTrustline()} className="rounded bg-blue-600 px-3 py-2 text-sm text-white hover:bg-blue-500">Add Trustline</button>
+      </div>
+      {formError && <p role="alert" className="mt-2 text-sm text-red-300">{formError}</p>}
 
-      {/* Established Trustlines List */}
-      <div className="mt-6 space-y-3">
-        {isLoadingTrustlines && trustlines.length === 0 ? (
-          <div className="py-8 text-center text-slate-400">
-            <RefreshCw className="h-6 w-6 animate-spin mx-auto text-cyan-400 mb-2" />
-            <p className="text-sm">Fetching established trustlines...</p>
-          </div>
-        ) : trustlines.length === 0 ? (
-          <div className="p-6 rounded-xl border border-dashed border-white/10 text-center bg-white/[0.02]">
-            <Coins className="h-8 w-8 text-slate-500 mx-auto mb-2 opacity-70" />
-            <p className="text-sm font-medium text-slate-300">No Custom Trustlines Established</p>
-            <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-              You only have the native XLM trustline. Add a trustline below to interact with tokens like USDC, EURC, or custom assets.
-            </p>
-          </div>
+      {visibleTrustlines.length === 0 ? <p className="mt-4 text-sm text-gray-400">No Custom Trustlines Established</p> : (
+        <div className="mt-4 space-y-5">{grouped.map(([label, items]) => <section key={label} aria-label={label}>{groupMode !== "none" && <h4 className="mb-2 text-xs uppercase text-gray-400">{label}</h4>}<div className="space-y-3">{items.map((item) => {
+          const issuerAddress = item.assetIssuer ?? item.issuer;
+          const key = getAssetMetadataKey(item.assetCode, issuerAddress);
+          const snapshot = snapshots[key];
+          const isHidden = hidden.includes(`${item.assetCode}:${issuerAddress}`);
+          return <div key={key} className="rounded-lg border border-gray-800 bg-gray-900/80 p-3"><div className="flex flex-wrap items-start justify-between gap-3"><div><span className="font-medium text-gray-200">{item.assetCode}</span><p className="text-xs text-gray-400">Issuer: {issuerAddress}</p><p className="mt-1 text-xs text-gray-400">Balance: {item.balance}</p><p className="mt-1 text-xs text-gray-500">{formatRefreshed(snapshot?.refreshedAt)}</p></div><div className="flex flex-wrap gap-1"><button type="button" aria-label={`View ${item.assetCode} asset details`} onClick={() => setDetails(item)} className="rounded p-2 text-gray-400 hover:text-white"><Info aria-hidden="true" className="h-4 w-4" /></button><button type="button" aria-label={`Refresh ${item.assetCode} metadata`} onClick={() => refresh(item)} className="rounded p-2 text-gray-400 hover:text-white"><RefreshCw aria-hidden="true" className="h-4 w-4" /></button><button type="button" onClick={() => setSelectedForRemoval(item)} className="rounded p-2 text-xs text-red-300 hover:text-red-200">Remove</button>{isHidden ? <button type="button" aria-label={`Show ${item.assetCode} asset`} onClick={() => showAsset(item)}>Show</button> : <button type="button" aria-label={`Hide ${item.assetCode} asset`} onClick={() => hideAsset(item)} className="rounded p-2 text-xs text-gray-400 hover:text-white">Hide</button>}</div></div>{groupMode === "category" && <div className="mt-3 flex gap-2"><input aria-label={`Category for ${item.assetCode}`} value={categoryDrafts[key] ?? userGroups[key] ?? ""} onChange={(event) => setCategoryDrafts((current) => ({ ...current, [key]: event.target.value }))} placeholder="e.g. Stablecoins" className="rounded border border-gray-700 bg-gray-950 px-2 py-1 text-xs text-white" /><button type="button" onClick={() => setUserGroups(saveAssetUserGroup(key, categoryDrafts[key] ?? userGroups[key] ?? ""))} className="text-xs text-blue-300">Save category</button></div>}</div>;
+        })}</div></section>)}</div>)}
+
+      {hidden.length > 0 && <p role="status" className="mt-3 text-xs text-amber-300">Hidden from wallet summaries; trustline retained.</p>}
+
+      {selectedForRemoval && (
+        Number(selectedForRemoval.balance) > 0 ? (
+          <p role="alert" className="mt-4 text-sm text-amber-300">Cannot remove trustline for {selectedForRemoval.assetCode}: you have a remaining balance of {selectedForRemoval.balance} {selectedForRemoval.assetCode}. You must send or exchange it before removal.</p>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {trustlines.map((item: Trustline) => {
-              const itemKey = `${item.assetCode}-${item.assetIssuer}`;
-              const isRemoving = removingAsset === itemKey;
-              const hasBalance = parseFloat(item.balance || '0') > 0;
-
-              return (
-                <div
-                  key={itemKey}
-                  className="p-4 rounded-xl bg-slate-950/60 border border-white/10 hover:border-cyan-500/30 transition-all flex flex-col justify-between"
-                >
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <div className="flex items-center space-x-2">
-                        <span className="font-bold text-white text-base tracking-wide">
-                          {item.assetCode}
-                        </span>
-                        <span className="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-cyan-400/10 text-cyan-300 border border-cyan-400/20">
-                          {item.assetType || 'Credit Asset'}
-                        </span>
-                      </div>
-                      <div className="mt-1 flex items-baseline space-x-1.5">
-                        <span className="text-xs text-slate-400">Balance:</span>
-                        <span className="text-sm font-semibold text-slate-100 font-mono">
-                          {item.balance}
-                        </span>
-                      </div>
-                    </div>
-
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleRemoveTrustline(item)}
-                      disabled={isRemoving}
-                      title={hasBalance ? 'Cannot remove trustline while balance > 0' : 'Remove trustline'}
-                      className="text-red-400 hover:text-red-300 hover:bg-red-500/10 h-8 px-2.5 text-xs"
-                    >
-                      {isRemoving ? (
-                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <>
-                          <Trash2 className="h-3.5 w-3.5 mr-1" />
-                          Remove
-                        </>
-                      )}
-                    </Button>
-                  </div>
-
-                  <div className="mt-3 pt-3 border-t border-white/5 space-y-1">
-                    <div className="flex items-center justify-between text-xs text-slate-400">
-                      <span>Limit:</span>
-                      <span className="font-mono text-slate-300 truncate max-w-[140px]">
-                        {parseFloat(item.limit || '0') > 1000000000 ? 'Maximum' : item.limit}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between text-xs text-slate-400">
-                      <span>Issuer:</span>
-                      <div className="flex items-center space-x-1">
-                        <span className="font-mono text-slate-300">
-                          {formatAddress(item.assetIssuer)}
-                        </span>
-                        <button
-                          onClick={() => handleCopy(item.assetIssuer, itemKey)}
-                          className="text-slate-400 hover:text-cyan-400 transition"
-                          title="Copy issuer address"
-                        >
-                          {copiedIssuer === itemKey ? (
-                            <Check className="h-3 w-3 text-green-400" />
-                          ) : (
-                            <Copy className="h-3 w-3" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-label="Confirm trustline removal">
+            <TrustlineRemovalExplanation assetCode={selectedForRemoval.assetCode} issuer={selectedForRemoval.assetIssuer ?? selectedForRemoval.issuer} currentBalance={selectedForRemoval.balance} reserveRebate="0.5000000" onCancel={() => setSelectedForRemoval(null)} onConfirm={() => {
+              removeTrustline(selectedForRemoval);
+              const issuerAddress = selectedForRemoval.assetIssuer ?? selectedForRemoval.issuer;
+              if (publicKey) void dispatch(removeAccountTrustline({ publicKey, assetCode: selectedForRemoval.assetCode, assetIssuer: issuerAddress }));
+              setSelectedForRemoval(null);
+            }} />
           </div>
-        )}
-      </div>
+        )
+      )}
 
-      {/* Quick Presets */}
-      <div className="mt-6 pt-5 border-t border-white/10">
-        <div className="flex items-center space-x-1.5 text-xs text-slate-400 mb-2">
-          <Info className="h-3.5 w-3.5 text-cyan-400" />
-          <span>Popular Verified Assets:</span>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          {POPULAR_ASSETS.map((asset) => {
-            const isAdded = trustlines.some(
-              (t) => t.assetCode.toUpperCase() === asset.code && t.assetIssuer === asset.issuer
-            );
-            return (
-              <button
-                key={asset.code}
-                type="button"
-                onClick={() => handleApplyPreset(asset.code, asset.issuer)}
-                className={`px-2.5 py-1 text-xs rounded-lg border transition flex items-center space-x-1.5 ${
-                  isAdded
-                    ? 'border-green-500/30 bg-green-500/10 text-green-400 opacity-80 cursor-default'
-                    : 'border-white/10 bg-white/5 text-slate-300 hover:border-cyan-400/40 hover:text-cyan-200'
-                }`}
-              >
-                <span className="font-semibold">{asset.code}</span>
-                <span className="text-[10px] text-slate-400">({asset.name})</span>
-                {isAdded && <Check className="h-3 w-3 text-green-400" />}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Add Trustline Form */}
-      <form onSubmit={handleAddTrustline} className="mt-5 space-y-3.5">
-        <h4 className="text-sm font-semibold text-white flex items-center space-y-1">
-          <span>Add Custom Asset Trustline</span>
-        </h4>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <Input
-            placeholder="Asset Code (e.g. USDC)"
-            value={assetCode}
-            onChange={(e) => setAssetCode(e.target.value.toUpperCase())}
-            maxLength={12}
-            required
-            className="bg-slate-950/70 border-white/10 text-white font-mono placeholder:text-slate-500"
-          />
-          <Input
-            placeholder="Limit (optional, default: 1,000,000)"
-            value={limit}
-            onChange={(e) => setLimit(e.target.value)}
-            className="bg-slate-950/70 border-white/10 text-white font-mono placeholder:text-slate-500"
-          />
-        </div>
-
-        <Input
-          placeholder="Issuer Public Address (G... 56 characters)"
-          value={assetIssuer}
-          onChange={(e) => setAssetIssuer(e.target.value)}
-          maxLength={56}
-          required
-          className="bg-slate-950/70 border-white/10 text-white font-mono placeholder:text-slate-500"
-        />
-
-        <Button
-          type="submit"
-          disabled={isAdding || !publicKey}
-          className="w-full bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white font-medium py-2.5 rounded-xl shadow-lg shadow-cyan-500/20"
-        >
-          {isAdding ? (
-            <span className="flex items-center justify-center">
-              <RefreshCw className="h-4 w-4 animate-spin mr-2" />
-              Establishing Trustline...
-            </span>
-          ) : (
-            <span className="flex items-center justify-center">
-              <Plus className="h-4 w-4 mr-1.5" />
-              Add Trustline
-            </span>
-          )}
-        </Button>
-      </form>
-    </Card>
+      {details && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"><section role="dialog" aria-modal="true" aria-labelledby="asset-details-title" className="w-full max-w-lg rounded-lg border border-gray-700 bg-gray-950 p-5"><div className="flex justify-between"><h2 id="asset-details-title" className="text-lg font-semibold">{details.assetCode} asset details</h2><button type="button" onClick={() => setDetails(null)} className="text-sm text-gray-400">Close</button></div><dl className="mt-4 space-y-3 text-sm"><div><dt className="text-gray-400">Issuer</dt><dd className="break-all font-mono">{details.assetIssuer ?? details.issuer}</dd></div><div><dt className="text-gray-400">Asset code</dt><dd>{details.assetCode}</dd></div><div><dt className="text-gray-400">Network</dt><dd>{getStellarNetwork() === "testnet" ? "Stellar Testnet" : getStellarNetwork() === "mainnet" ? "Stellar Mainnet" : "Network unknown"}</dd></div><div><dt className="text-gray-400">Trustline state</dt><dd>Established · Balance {details.balance}</dd></div><div><dt className="text-gray-400">Metadata freshness</dt><dd>{formatRefreshed(snapshots[getAssetMetadataKey(details.assetCode, details.assetIssuer ?? details.issuer)]?.refreshedAt)}</dd></div></dl><a href={getExplorerUrl(details)} target="_blank" rel="noopener noreferrer" className="mt-5 inline-flex items-center gap-2 text-sm text-blue-300"><ExternalLink aria-hidden="true" className="h-4 w-4" /> Open asset on Stellar Expert</a></section></div>
+      )}
+    </div>
   );
-};
+}
 
 export default TrustlinesPanel;

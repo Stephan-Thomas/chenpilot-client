@@ -1,3 +1,12 @@
+/** Kinds of action the app can be asked to run while the device is offline. */
+export type OfflineActionKind =
+  | 'chat_message'
+  | 'payment'
+  | 'transaction_signing'
+  | 'wallet_connection'
+  | 'contact_mutation'
+  | 'account_change';
+
 /** The only operations that may be queued offline. Add to this list deliberately. */
 export const QUEUEABLE_OFFLINE_ACTIONS: readonly OfflineActionKind[] = ['chat_message'];
 
@@ -6,22 +15,8 @@ export function isQueueableOfflineAction(kind: string): kind is OfflineActionKin
   return (QUEUEABLE_OFFLINE_ACTIONS as readonly string[]).includes(kind);
 }
 
-export type OfflineActionKind = 'chat_message' | 'payment' | 'signing' | 'send_payment' | 'deploy_contract' | 'contact_update' | string;
-
-export const offlineQueueRefusal = (kind: OfflineActionKind): string | null => {
-  switch (kind) {
-    case 'chat_message':
-      return null;
-    case 'payment':
-    case 'send_payment':
-      return 'Payments cannot be queued offline. Please reconnect to send payments.';
-    case 'signing':
-      return 'Signing operations cannot be queued offline.';
-    case 'deploy_contract':
-      return 'Contract deployment cannot be queued offline.';
-    case 'contact_update':
-      return 'Contact updates cannot be queued offline.';
-    default:
-      return `Action kind "${kind}" is not supported for offline queueing.`;
-  }
-};
+/** Why `kind` cannot be queued offline, or `null` when it may be. */
+export function offlineQueueRefusal(kind: string): string | null {
+  if (isQueueableOfflineAction(kind)) return null;
+  return `"${kind}" is not queued offline. Reconnect to run it.`;
+}

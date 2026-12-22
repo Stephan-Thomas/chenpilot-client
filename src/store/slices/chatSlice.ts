@@ -1,250 +1,14 @@
 import { createSlice, createAsyncThunk, PayloadAction } from "@reduxjs/toolkit";
+import { enableMapSet } from "immer";
 import { logger } from "../../utils/logger";
-import { ChatMessage, AgentQueryRequest, Conversation, ChatHistoryStatus } from "@/types";
+import { ChatMessage, Conversation, MessageFeedback, ChatHistoryStatus, ThreadState } from "@/types";
 import { AgentQueryResponse } from "@/types/agent";
+import type { AgentCapabilitiesResult } from "@/types/agent";
 import apiService from "@/services/api";
-import { canTransition, getDeliveryState, DeliveryState } from "@/store/messageDelivery";
 import { logout } from "./authSlice";
-import { classifyAgentError, isRetryableErrorKind, isStateChangingQuery } from "@/services/agentService";
-import {
-  CONVERSATION_DELETED,
-  cancelConversationRequests,
-  isConversationDeleted,
-  trackConversationRequest,
-} from "@/store/conversationRequests";
+import { clearChatDraft } from "@/utils/format";
+import { VOICE_MESSAGE } from "@/constants";
 
-const OFFLINE_STORAGE_TTL = {
-  queueMs: 7 * 24 * 60 * 60 * 1000,
-  chatHistoryMs: 30 * 24 * 60 * 60 * 1000,
-  conversationsMs: 30 * 24 * 60 * 60 * 1000,
-};
-
-interface ChatThunkState {
-  auth: {
-    user: { id?: string } | null;
-  };
-  chat: Pick<ChatState, 'currentConversation' | 'isLoading' | 'isTyping'>;
-}
-
-const getErrorMessage = (error: unknown, fallback: string): string => {
-  if (error instanceof Error) return error.message;
-  if (typeof error !== 'object' || error === null) return fallback;
-
-  const response = (error as { response?: unknown }).response;
-  if (typeof response === 'object' && response !== null) {
-    const data = (response as { data?: unknown }).data;
-    if (typeof data === 'object' && data !== null) {
-      const message = (data as { message?: unknown }).message;
-      if (typeof message === 'string') return message;
-    }
-  }
-
-  return fallback;
-};
-
-const getTimestampMs = (value: unknown): number | null => {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return value;
-  }
-
-  if (typeof value === 'string') {
-    const numeric = Number(value);
-    if (!Number.isNaN(numeric)) return numeric;
-    const parsed = Date.parse(value);
-    if (!Number.isNaN(parsed)) return parsed;
-  }
-
-  if (value instanceof Date) {
-    const parsed = value.getTime();
-    if (!Number.isNaN(parsed)) return parsed;
-  }
-
-  return null;
-};
-
-const isStorageQuotaError = (error: unknown): boolean => {
-  if (!error) return false;
-
-  if (typeof error === 'object') {
-    const candidate = error as { name?: string; code?: number };
-    if (
-      candidate.name === 'QuotaExceededError' ||
-      candidate.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
-      candidate.code === 22 ||
-      candidate.code === 1014
-    ) {
-      return true;
-    }
-  }
-
-  if (error instanceof DOMException) {
-    return (
-      error.name === 'QuotaExceededError' ||
-      error.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
-      error.code === 22 ||
-      error.code === 1014
-    );
-  }
-
-  return false;
-};
-
-const getSafeTimestamp = (value: unknown): number | null => {
-  if (!value || typeof value !== 'object') {
-    return getTimestampMs(value);
-  }
-
-  const record = value as Record<string, unknown>;
-  const candidates = [
-    record.timestamp,
-    record.serverTimestamp,
-    record.updatedAt,
-    record.createdAt,
-    record.metadata,
-  ];
-
-  for (const candidate of candidates) {
-    const ts = getTimestampMs(candidate);
-    if (ts !== null) {
-      return ts;
-    }
-
-    if (candidate && typeof candidate === 'object') {
-      const nested = candidate as Record<string, unknown>;
-      const nestedTs = getTimestampMs(nested.clientTimestamp) ?? getTimestampMs(nested.serverTimestamp);
-      if (nestedTs !== null) {
-        return nestedTs;
-      }
-    }
-  }
-
-  return null;
-};
-
-const getPrunedOfflineValue = (key: string, value: unknown): unknown => {
-  if (typeof window === 'undefined') return value;
-
-  const now = Date.now();
-
-  if (key === 'messageQueue') {
-    if (!Array.isArray(value)) return value;
-    return value.filter((item) => {
-      if (!item || typeof item !== 'object') return false;
-      const ts = getSafeTimestamp(item);
-      if (ts === null) return true;
-      return ts >= now - OFFLINE_STORAGE_TTL.queueMs;
-    });
-  }
-
-  if (key === 'chat_history') {
-    if (!value || typeof value !== 'object') return value;
-
-    const prunedHistory: Record<string, unknown> = {};
-    for (const [conversationId, messages] of Object.entries(value as Record<string, unknown>)) {
-      if (!Array.isArray(messages)) {
-        prunedHistory[conversationId] = messages;
-        continue;
-      }
-
-      const filteredMessages = messages.filter((message) => {
-        const ts = getSafeTimestamp(message);
-        if (ts === null) return true;
-        return ts >= now - OFFLINE_STORAGE_TTL.chatHistoryMs;
-      });
-
-      if (filteredMessages.length > 0) {
-        prunedHistory[conversationId] = filteredMessages;
-      }
-    }
-
-    return prunedHistory;
-  }
-
-  if (key === 'conversations') {
-    if (!Array.isArray(value)) return value;
-    return value.filter((conversation) => {
-      if (!conversation || typeof conversation !== 'object') return false;
-      const updatedAt = getSafeTimestamp(conversation);
-      if (updatedAt === null) return true;
-      return updatedAt >= now - OFFLINE_STORAGE_TTL.conversationsMs;
-    });
-  }
-
-  return value;
-};
-
-const pruneExpiredOfflineData = () => {
-  if (typeof window === 'undefined') return;
-
-  const saveValue = (key: string, value: unknown) => {
-    try {
-      localStorage.setItem(key, JSON.stringify(value));
-    } catch {
-      // Ignore cascade failures; keep the first failure as the user-facing signal.
-    }
-  };
-
-  try {
-    const rawQueue = localStorage.getItem('messageQueue');
-    if (rawQueue) {
-      const parsedQueue = JSON.parse(rawQueue);
-      saveValue('messageQueue', getPrunedOfflineValue('messageQueue', parsedQueue));
-    }
-  } catch {
-    // Ignore malformed queue data and continue with the rest of the cleanup.
-  }
-
-  try {
-    const rawHistory = localStorage.getItem('chat_history');
-    if (rawHistory) {
-      const parsedHistory = JSON.parse(rawHistory);
-      saveValue('chat_history', getPrunedOfflineValue('chat_history', parsedHistory));
-    }
-  } catch {
-    // Ignore malformed chat history and continue.
-  }
-
-  try {
-    const rawConversations = localStorage.getItem('conversations');
-    if (rawConversations) {
-      const parsedConversations = JSON.parse(rawConversations);
-      saveValue('conversations', getPrunedOfflineValue('conversations', parsedConversations));
-    }
-  } catch {
-    // Ignore malformed conversations data and continue.
-  }
-};
-
-export const persistOfflineStorage = <T>(key: string, value: T, context: string): string | null => {
-  if (typeof window === 'undefined') {
-    return null;
-  }
-
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-    return null;
-  } catch (error) {
-    if (!isStorageQuotaError(error)) {
-      return `Offline ${context} is unavailable because storage could not be saved.`;
-    }
-
-    pruneExpiredOfflineData();
-
-    const sanitizedValue = getPrunedOfflineValue(key, value);
-
-    try {
-      localStorage.setItem(key, JSON.stringify(sanitizedValue));
-      return null;
-    } catch (retryError) {
-      if (isStorageQuotaError(retryError)) {
-        return `Offline ${context} is unavailable because browser storage is full. Old expired offline data was cleared to make space.`;
-      }
-      return `Offline ${context} is unavailable because the browser refused to save it.`;
-    }
-  }
-};
-
-export const isStorageQuotaFailure = (error: unknown): boolean => isStorageQuotaError(error);
 
 // ─── Voice message payload ────────────────────────────────────────────────────
 export interface SendVoiceMessagePayload {
@@ -265,12 +29,16 @@ interface ChatState {
   agentStatus: {
     isConnected: boolean;
     lastHealthCheck: string | null;
-    capabilities: AgentCapabilities | null;
+    capabilities: AgentCapabilitiesResult | null;
   };
   chatHistory: { [conversationId: string]: ChatMessage[] };
   tags: { [userId: string]: string[] };
   selectedTags: string[];
   isOnline: boolean;
+  /** Whether `messages` came from the local cache or a live server response (#289). */
+  dataSource: "live" | "cached";
+  /** When live data was last received from the server (ISO 8601), or null (#289). */
+  lastSyncedAt: string | null;
   messageQueue: Array<{ id: string; query: string; timestamp: string }>;
   pendingMessages: Set<string>;
   optimisticUpdates: Map<string, ChatMessage>;
@@ -279,11 +47,17 @@ interface ChatState {
   historyError: string | null;
   /** Partial agent reply while a streamed response is in flight (#261); cleared when it settles. */
   streamingResponse: { requestId: string; text: string } | null;
+  /** Sanitized tool categories reported for the in-flight request (#679); cleared when it settles. */
+  toolActivity: { requestId: string; items: ToolActivityItem[] } | null;
+  /** Id of the agent message currently being continued (#677), or null. */
+  continuingMessageId: string | null;
   /** Cursor for the next older history page (#264); null when unknown or exhausted. */
   historyCursor: string | null;
   historyHasMore: boolean;
   isLoadingOlderHistory: boolean;
   olderHistoryError: string | null;
+  /** Currently open message thread panel state (#044). */
+  activeThread: ThreadState | null;
 }
 
 const initialState: ChatState = {
@@ -302,19 +76,72 @@ const initialState: ChatState = {
   tags: {},
   selectedTags: [],
   isOnline: typeof window !== "undefined" && navigator.onLine,
+  dataSource: "cached",
+  lastSyncedAt: readLastSyncedAt(),
   messageQueue: [],
   pendingMessages: new Set(),
   optimisticUpdates: new Map(),
   historyStatus: "idle",
   historyError: null,
   streamingResponse: null,
+  toolActivity: null,
+  continuingMessageId: null,
   historyCursor: null,
   historyHasMore: false,
   isLoadingOlderHistory: false,
   olderHistoryError: null,
+  activeThread: null,
 };
 
 const DEFAULT_CONVERSATION_TITLE = "New Chat";
+
+/** Save the open conversation's messages after an in-place change (#677, #678). */
+const persistCurrentHistory = (state: ChatState) => {
+  if (!state.currentConversation) return;
+  state.chatHistory[state.currentConversation.id] = [...state.messages];
+  if (typeof window !== "undefined") {
+    try {
+      localStorage.setItem("chat_history", JSON.stringify(state.chatHistory));
+    } catch {
+      // Storage full or unavailable: the in-memory state is still correct
+    }
+  }
+};
+
+const persistFeedbackMessages = (state: ChatState, conversationId: string, messages: ChatMessage[]) => {
+  const savedMessages = [...messages];
+  state.chatHistory[conversationId] = savedMessages;
+  const conversation = state.conversations.find((item) => item.id === conversationId);
+  if (conversation) conversation.messages = savedMessages;
+  if (state.currentConversation?.id === conversationId) {
+    state.currentConversation.messages = savedMessages;
+  }
+
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem("chat_history", JSON.stringify(state.chatHistory));
+    const rawConversations = JSON.parse(localStorage.getItem("conversations") || "[]");
+    if (Array.isArray(rawConversations)) {
+      const conversations = rawConversations.map((item: Conversation) =>
+        item.id === conversationId ? { ...item, messages: savedMessages } : item,
+      );
+      if (!conversations.some((item: Conversation) => item.id === conversationId)) {
+        const stateConversation = state.conversations.find((item) => item.id === conversationId);
+        if (stateConversation) conversations.unshift({ ...stateConversation, messages: savedMessages });
+      }
+      localStorage.setItem("conversations", JSON.stringify(conversations));
+    }
+  } catch {
+    // Keep the in-memory feedback state usable when local storage is unavailable.
+  }
+};
+
+const updateMessageFeedback = (message: ChatMessage, feedback: MessageFeedback | null) => {
+  const metadata = { ...message.metadata };
+  if (feedback) metadata.feedback = feedback;
+  else delete metadata.feedback;
+  message.metadata = metadata;
+};
 
 export const generateConversationTitle = (content: unknown): string => {
   if (typeof content !== "string") return DEFAULT_CONVERSATION_TITLE;
@@ -439,6 +266,36 @@ export const sortMessagesChronologically = (messages: ChatMessage[]): ChatMessag
   });
 };
 
+/** Queued offline messages older than this are dropped instead of replayed (#290). */
+export const OFFLINE_QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function isQueuedMessageExpired(msg: { timestamp?: string }, now: number = Date.now()): boolean {
+  const queuedAt = Date.parse(msg?.timestamp ?? '');
+  return Number.isNaN(queuedAt) || now - queuedAt > OFFLINE_QUEUE_TTL_MS;
+}
+
+/** Storage key for the last live sync time (#289). */
+export const LAST_SYNCED_AT_KEY = "chat_last_synced_at";
+
+function readLastSyncedAt(): string | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage.getItem("chat_last_synced_at") : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Record that the visible conversation reflects a live server response (#289). */
+function markLive(state: ChatState): void {
+  state.dataSource = "live";
+  state.lastSyncedAt = new Date().toISOString();
+  try {
+    if (typeof window !== "undefined") window.localStorage.setItem("chat_last_synced_at", state.lastSyncedAt);
+  } catch {
+    // Storage denied: keep the in-memory time only
+  }
+}
+
 /**
  * Merge server messages into the local list by message id; the server copy wins (#265).
  */
@@ -464,13 +321,17 @@ export const fetchChatHistory = createAsyncThunk(
   async (_: void, { rejectWithValue }) => {
     try {
       return await apiService.getChatHistory({ limit: HISTORY_PAGE_SIZE });
-    } catch (error: any) {
-      const status = error?.response?.status;
+    } catch (error) {
+      const apiError = error as {
+        response?: { status?: number; data?: { message?: string } };
+        message?: string;
+      };
+      const status = apiError?.response?.status;
       if (status === 404 || status === 501) {
         return { messages: [] as ChatMessage[], nextCursor: null, hasMore: false };
       }
       return rejectWithValue(
-        error?.response?.data?.message || error?.message || "Failed to load chat history",
+        apiError?.response?.data?.message || apiError?.message || "Failed to load chat history",
       );
     }
   },
@@ -487,9 +348,13 @@ export const loadOlderHistory = createAsyncThunk(
     try {
       const page = await apiService.getChatHistory({ before: cursor, limit: HISTORY_PAGE_SIZE });
       return { page, cursor };
-    } catch (error: any) {
+    } catch (error) {
+      const apiError = error as {
+        response?: { data?: { message?: string } };
+        message?: string;
+      };
       return rejectWithValue(
-        error?.response?.data?.message || error?.message || "Failed to load older messages",
+        apiError?.response?.data?.message || apiError?.message || "Failed to load older messages",
       );
     }
   },
@@ -507,10 +372,39 @@ export const loadOlderHistory = createAsyncThunk(
  */
 export const deleteConversation = createAsyncThunk(
   "chat/deleteConversation",
-  async (conversationId: string, { dispatch }) => {
+  async (conversationId: string, { dispatch, getState }) => {
     const cancelled = cancelConversationRequests(conversationId);
+    // Keep a time-bounded snapshot so the conversation can be restored (#673)
+    const chat = (getState() as { chat: ChatState }).chat;
+    const conversation = chat.conversations.find((conv) => conv.id === conversationId)
+      ?? (chat.currentConversation?.id === conversationId ? chat.currentConversation : null);
+    if (conversation) {
+      // The open conversation's live messages are the freshest copy
+      const messages = chat.currentConversation?.id === conversationId
+        ? chat.messages
+        : chat.chatHistory[conversationId] ?? conversation.messages ?? [];
+      stashDeletedConversation(conversation, messages);
+    }
     dispatch(chatSlice.actions.deleteConversationLocally(conversationId));
-    return { conversationId, cancelled };
+    return { conversationId, cancelled, recoverable: Boolean(conversation) };
+  },
+);
+
+/**
+ * Restore a conversation removed within the retention window (#673). Requests that were in
+ * flight when it was deleted stay cancelled; new messages in it are accepted again.
+ */
+export const restoreConversation = createAsyncThunk(
+  "chat/restoreConversation",
+  async (conversationId: string, { dispatch, rejectWithValue }) => {
+    const entry = takeRecentlyDeleted(conversationId);
+    if (!entry) return rejectWithValue("This conversation can no longer be restored.");
+    unmarkConversationDeleted(conversationId);
+    dispatch(chatSlice.actions.restoreConversationLocally({
+      conversation: entry.conversation,
+      messages: entry.messages,
+    }));
+    return entry.conversation;
   },
 );
 
@@ -570,6 +464,8 @@ export type SendMessageArg =
       clientTimestamp?: number;
       /** Reuse the original request id when retrying, so the backend can deduplicate (#262). */
       clientRequestId?: string;
+      /** The user confirmed this state-changing request in the review dialog (#680). */
+      actionConfirmed?: boolean;
     };
 
 const clientRequestIdFor = (arg: SendMessageArg, requestId: string): string =>
@@ -587,6 +483,15 @@ const retryMetadata = (query: string, tempId: string, requestId: string, errorKi
   retryTempId: tempId,
   stateChanging: isStateChangingQuery(query),
 });
+
+/** Another agent request is in flight. */
+const isChatBusy = (state: unknown): boolean => {
+  const chat = (state as { chat: ChatState }).chat;
+  return chat.isLoading || chat.isTyping;
+};
+
+const getErrorMessage = (error: unknown, fallback: string): string =>
+  error instanceof Error && error.message ? error.message : fallback;
 
 function isAbortError(error: unknown): boolean {
   const err = error as { code?: string; name?: string; message?: string };
@@ -639,7 +544,6 @@ export const sendMessage = createAsyncThunk(
         };
       }
 
-      const response = await apiService.queryAgent({ userId, query });
       // The client request id is the idempotency key: a retry reuses it so the backend can
       // recognise a repeat (#262).
       const clientRequestId = clientRequestIdFor(arg, requestId);
@@ -652,11 +556,21 @@ export const sendMessage = createAsyncThunk(
       let response: AgentQueryResponse;
       try {
         response = await apiService.queryAgent(
-          { userId, query, clientRequestId },
+          {
+            userId,
+            query,
+            clientRequestId,
+            // Per-conversation response style; omitted when it is the default (#676)
+            responseStyle: toResponseStyleRequest(getResponseStyle(conversation.id)),
+            // Only set after the user reviewed a state-changing request (#680)
+            ...(typeof arg === 'object' && arg.actionConfirmed ? { actionConfirmed: true } : {}),
+          },
           {
             signal: tracked.signal,
             // Partial text is streamed into `streamingResponse` when the backend supports it (#261)
             onDelta: (text) => dispatch(streamingDelta({ requestId, text })),
+            // Supported tool categories only; names and payloads are dropped upstream (#679)
+            onToolActivity: (activity) => dispatch(toolActivityUpdate({ requestId, activity })),
           },
         );
       } catch (error) {
@@ -696,31 +610,40 @@ export const sendMessage = createAsyncThunk(
       }
 
       // Extract server timestamp from response if available
-      const rawServerTimestamp = (response.result as any).serverTimestamp
-        || (response.result as any).timestamp
-        || (response as any).serverTimestamp
-        || (response as any).timestamp
+      const resultMeta = response.result as
+        | { serverTimestamp?: unknown; timestamp?: unknown }
+        | undefined;
+      const responseMeta = response as { serverTimestamp?: unknown; timestamp?: unknown };
+      const rawServerTimestamp = resultMeta?.serverTimestamp
+        || resultMeta?.timestamp
+        || responseMeta.serverTimestamp
+        || responseMeta.timestamp
         || Date.now();
 
       const serverTimestamp = typeof rawServerTimestamp === 'string' && isNaN(Number(rawServerTimestamp))
         ? new Date(rawServerTimestamp).getTime()
         : Number(rawServerTimestamp);
+      const serverTimestampMs = Number.isFinite(serverTimestamp) ? serverTimestamp : Date.now();
+      const messageTimestamp = new Date(serverTimestampMs).toISOString();
 
       // Create user message representation with updated serverTimestamp and success status.
       // Adopt the server id when the backend returns one (#266).
       const serverId = response.result.userMessageId;
+      const userMessageTimestamp = new Date(clientTimestamp).toISOString();
+      const agentMessageTimestamp = new Date(serverTimestamp).toISOString();
+
       const userMessage: ChatMessage = {
         id: serverId ?? tempId,
         type: 'user',
         content: query,
-        timestamp: messageTimestamp,
-        serverTimestamp: serverTimestampMs,
+        timestamp: userMessageTimestamp,
+        serverTimestamp,
         metadata: {
           status: 'success',
           delivery: 'sent',
           serverId,
           clientTimestamp: clientTimestamp,
-          serverTimestamp: serverTimestampMs,
+          serverTimestamp,
           optimisticId: tempId,
           tempId,
         },
@@ -730,8 +653,8 @@ export const sendMessage = createAsyncThunk(
         id: `msg_agent_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
         type: "agent",
         content,
-        timestamp: messageTimestamp,
-        serverTimestamp: serverTimestampMs,
+        timestamp: agentMessageTimestamp,
+        serverTimestamp,
         metadata: {
           status: 'success',
           success: response.result.success,
@@ -745,6 +668,10 @@ export const sendMessage = createAsyncThunk(
                 stateChanging: response.result.stateChanging,
               }),
           executionTrace: response.result.executionTrace,
+          // Backend citations, validated before they are stored or rendered (#674)
+          sources: normalizeSourceReferences(response.result.sources ?? response.result.citations),
+          // Only when the backend says the reply hit an output limit (#677)
+          ...(isTruncatedResult(response.result) ? { truncated: true } : {}),
           serverTimestamp: serverTimestamp,
           // Store raw structured data in metadata if it was JSON
           rawData: typeof content !== "string" ? content : undefined,
@@ -763,49 +690,7 @@ export const sendMessage = createAsyncThunk(
 
 export const regenerateLastResponse = createAsyncThunk(
   "chat/regenerateLastResponse",
-  async (_, { getState, rejectWithValue, signal }) => {
-    const state = getState() as { chat: ChatState };
-    if (state.chat.isTyping || state.chat.isLoading) {
-      return rejectWithValue("busy");
-    }
-    if (state.chat.currentConversation && state.chat.currentConversation.isActive === false) {
-      return rejectWithValue("inactive");
-    }
-    const messages: ChatMessage[] = state.chat.messages;
-    const lastAgent = [...messages].reverse().find((message) => message.type === "agent");
-    if (!lastAgent) {
-      return rejectWithValue("no agent message");
-    }
-    const agentIndex = messages.findIndex((message) => message.id === lastAgent.id);
-    const precedingUser = [...messages.slice(0, agentIndex)]
-      .reverse()
-      .find((message) => message.type === "user");
-    if (!precedingUser) {
-      return rejectWithValue("no user message");
-    }
-    const userId = state.auth.user?.id;
-    if (!userId) {
-      return rejectWithValue("User not authenticated");
-    }
-    try {
-      const response = await apiService.queryAgent(
-        { userId, query: String(precedingUser.content) },
-        { signal },
-      );
-      return {
-        agentId: lastAgent.id,
-        content: response.result.data,
-        response,
-      };
-    } catch (error: unknown) {
-      if (signal.aborted || isAbortError(error)) {
-        return rejectWithValue(ABORT_ERROR);
-      }
-      return rejectWithValue(
-        error instanceof Error ? error.message : "Failed to regenerate message",
-      );
-    }
-  },
+
 );
 
 // ─── sendVoiceMessage thunk ───────────────────────────────────────────────────
@@ -814,10 +699,6 @@ export const sendVoiceMessage = createAsyncThunk(
   'chat/sendVoiceMessage',
   async (payload: SendVoiceMessagePayload, { getState, rejectWithValue }) => {
     const state = getState() as ChatThunkState;
-
-    if (state.chat.isLoading || state.chat.isTyping) {
-      return rejectWithValue('A message is already in progress');
-    }
 
     const userId = state.auth.user?.id;
     if (!userId) {
@@ -894,6 +775,13 @@ export const sendVoiceMessage = createAsyncThunk(
     }
 
     return { conversation, voiceMessage, agentMessage };
+  },
+  {
+    // Runs before `pending` flips isLoading/isTyping, so the busy guard sees real state
+    condition: (_: SendVoiceMessagePayload, { getState }) => {
+      const state = getState() as ChatThunkState;
+      return !(state.chat.isLoading || state.chat.isTyping);
+    },
   },
 );
 
@@ -975,7 +863,32 @@ const chatSlice = createSlice({
           ...action.payload.updates,
         };
         state.messages = sortMessagesChronologically(state.messages);
+        persistCurrentHistory(state);
       }
+    },
+    setMessageFeedback: (
+      state,
+      action: PayloadAction<{
+        messageId: string;
+        feedback: MessageFeedback | null;
+        conversationId?: string;
+      }>,
+    ) => {
+      const conversationId = action.payload.conversationId ?? state.currentConversation?.id;
+      if (conversationId && conversationId !== state.currentConversation?.id) {
+        const conversation = state.conversations.find((item) => item.id === conversationId);
+        const messages = state.chatHistory[conversationId] ?? conversation?.messages ?? [];
+        const message = messages.find((item) => item.id === action.payload.messageId);
+        if (!message) return;
+        updateMessageFeedback(message, action.payload.feedback);
+        persistFeedbackMessages(state, conversationId, messages);
+        return;
+      }
+
+      const message = state.messages.find((item) => item.id === action.payload.messageId);
+      if (!message) return;
+      updateMessageFeedback(message, action.payload.feedback);
+      if (conversationId) persistFeedbackMessages(state, conversationId, state.messages);
     },
     removeMessage: (state, action: PayloadAction<string>) => {
       state.messages = state.messages.filter(
@@ -987,7 +900,7 @@ const chatSlice = createSlice({
       action: PayloadAction<{
         isConnected: boolean;
         lastHealthCheck: string | null;
-        capabilities?: AgentCapabilities | null;
+        capabilities?: AgentCapabilitiesResult | null;
       }>,
     ) => {
       state.agentStatus = { ...state.agentStatus, ...action.payload };
@@ -1015,6 +928,8 @@ const chatSlice = createSlice({
     },
     loadChatHistory: (state, action: PayloadAction<string>) => {
       const conversationId = action.payload;
+      // Loaded from local storage, not the server (#289)
+      state.dataSource = "cached";
       const conversation = state.conversations.find((item) => item.id === conversationId);
       state.currentConversation = conversation ?? state.currentConversation;
       const loadedMessages = state.chatHistory[conversationId] ?? conversation?.messages ?? [];
@@ -1059,9 +974,18 @@ const chatSlice = createSlice({
         const savedHistory = localStorage.getItem("chat_history");
         if (savedHistory) {
           try {
-            state.chatHistory = JSON.parse(savedHistory);
-          } catch (error) {
-            console.error("Failed to parse chat history:", error);
+            const parsed = JSON.parse(savedHistory);
+            if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+              state.chatHistory = parsed;
+            } else {
+              // Unexpected schema (e.g. array or primitive from an old version) — clear the key.
+              logger.warn('[initializeChatHistory] Unexpected schema in localStorage key "chat_history"; clearing key and recovering to empty history.');
+              localStorage.removeItem("chat_history");
+              state.chatHistory = {};
+            }
+          } catch {
+            logger.warn('[initializeChatHistory] Malformed JSON in localStorage key "chat_history"; clearing key and recovering to empty history.');
+            localStorage.removeItem("chat_history");
             state.chatHistory = {};
           }
         }
@@ -1083,9 +1007,18 @@ const chatSlice = createSlice({
 
       // Save to localStorage
       if (typeof window !== "undefined") {
-        const conversations = JSON.parse(
-          localStorage.getItem("conversations") || "[]",
-        );
+        let conversations: Conversation[] = [];
+        try {
+          const raw = JSON.parse(localStorage.getItem("conversations") || "[]");
+          conversations = Array.isArray(raw) ? raw : [];
+          if (!Array.isArray(raw)) {
+            logger.warn('[saveConversationLocally] Unexpected schema in localStorage key "conversations"; recovering to empty list.');
+            localStorage.removeItem("conversations");
+          }
+        } catch {
+          logger.warn('[saveConversationLocally] Malformed JSON in localStorage key "conversations"; clearing key and recovering to empty list.');
+          localStorage.removeItem("conversations");
+        }
         const existingIndex = conversations.findIndex((item: Conversation) => item.id === conversation.id);
         if (existingIndex >= 0) conversations[existingIndex] = conversation;
         else conversations.unshift(conversation);
@@ -1103,10 +1036,11 @@ const chatSlice = createSlice({
     loadConversationsLocally: (state) => {
       if (typeof window !== "undefined") {
         try {
-          const conversations = JSON.parse(localStorage.getItem("conversations") || "[]");
+          const rawConversations = localStorage.getItem("conversations");
+          const conversations = rawConversations ? JSON.parse(rawConversations) : [];
           const history = JSON.parse(localStorage.getItem("chat_history") || "{}");
-          state.conversations = Array.isArray(conversations)
-            ? conversations.map((conversation: Conversation) => {
+          if (Array.isArray(conversations)) {
+            state.conversations = conversations.map((conversation: Conversation) => {
               const messages = conversation.messages || history[conversation.id] || [];
               const firstUserMessage = messages.find(
                 (message: ChatMessage) => message.type === "user",
@@ -1117,10 +1051,15 @@ const chatSlice = createSlice({
                   title: generateConversationTitle(firstUserMessage.content),
                 }
                 : conversation;
-            })
-            : [];
-          localStorage.setItem("conversations", JSON.stringify(state.conversations));
+            });
+            localStorage.setItem("conversations", JSON.stringify(state.conversations));
+          } else {
+            localStorage.removeItem("conversations");
+            state.conversations = [];
+          }
         } catch {
+          logger.warn('[loadConversationsLocally] Malformed JSON in localStorage key "conversations"; clearing key and recovering to empty list.');
+          localStorage.removeItem("conversations");
           state.conversations = [];
         }
       }
@@ -1143,17 +1082,35 @@ const chatSlice = createSlice({
 
       // Update localStorage
       if (typeof window !== "undefined") {
-        const conversations = JSON.parse(
-          localStorage.getItem("conversations") || "[]",
-        );
+        let conversations: Conversation[] = [];
+        try {
+          const rawConvs = JSON.parse(localStorage.getItem("conversations") || "[]");
+          conversations = Array.isArray(rawConvs) ? rawConvs : [];
+          if (!Array.isArray(rawConvs)) {
+            logger.warn('[deleteConversationLocally] Unexpected schema in localStorage key "conversations"; clearing key.');
+            localStorage.removeItem("conversations");
+          }
+        } catch {
+          logger.warn('[deleteConversationLocally] Malformed JSON in localStorage key "conversations"; clearing key.');
+          localStorage.removeItem("conversations");
+        }
         const updatedConversations = conversations.filter(
           (conv: Conversation) => conv.id !== conversationId,
         );
         const conversationsError = persistOfflineStorage("conversations", updatedConversations, "conversation list");
 
-        const chatHistory = JSON.parse(
-          localStorage.getItem("chat_history") || "{}",
-        );
+        let chatHistory: Record<string, unknown> = {};
+        try {
+          const rawHistory = JSON.parse(localStorage.getItem("chat_history") || "{}");
+          chatHistory = (typeof rawHistory === 'object' && rawHistory !== null && !Array.isArray(rawHistory)) ? rawHistory : {};
+          if (typeof rawHistory !== 'object' || rawHistory === null || Array.isArray(rawHistory)) {
+            logger.warn('[deleteConversationLocally] Unexpected schema in localStorage key "chat_history"; clearing key.');
+            localStorage.removeItem("chat_history");
+          }
+        } catch {
+          logger.warn('[deleteConversationLocally] Malformed JSON in localStorage key "chat_history"; clearing key.');
+          localStorage.removeItem("chat_history");
+        }
         delete chatHistory[conversationId];
         const chatHistoryError = persistOfflineStorage("chat_history", chatHistory, "chat history");
 
@@ -1161,6 +1118,35 @@ const chatSlice = createSlice({
           state.error = conversationsError || chatHistoryError;
         } else {
           state.error = null;
+        }
+      }
+    },
+    restoreConversationLocally: (
+      state,
+      action: PayloadAction<{ conversation: Conversation; messages: ChatMessage[] }>,
+    ) => {
+      const { conversation, messages } = action.payload;
+      state.conversations = [
+        conversation,
+        ...state.conversations.filter((conv) => conv.id !== conversation.id),
+      ];
+      state.chatHistory[conversation.id] = messages;
+      if (typeof window !== "undefined") {
+        try {
+          const rawConvs = JSON.parse(localStorage.getItem("conversations") || "[]");
+          const stored: Conversation[] = Array.isArray(rawConvs) ? rawConvs : [];
+          localStorage.setItem(
+            "conversations",
+            JSON.stringify([conversation, ...stored.filter((conv) => conv.id !== conversation.id)]),
+          );
+          const rawHistory = JSON.parse(localStorage.getItem("chat_history") || "{}");
+          const history = typeof rawHistory === "object" && rawHistory !== null && !Array.isArray(rawHistory)
+            ? rawHistory
+            : {};
+          history[conversation.id] = messages;
+          localStorage.setItem("chat_history", JSON.stringify(history));
+        } catch {
+          logger.warn("[restoreConversationLocally] Could not persist the restored conversation.");
         }
       }
     },
@@ -1179,9 +1165,18 @@ const chatSlice = createSlice({
         }
         // Persist to localStorage
         if (typeof window !== "undefined") {
-          const conversations = JSON.parse(
-            localStorage.getItem("conversations") || "[]",
-          );
+          let conversations: Conversation[] = [];
+          try {
+            const raw = JSON.parse(localStorage.getItem("conversations") || "[]");
+            conversations = Array.isArray(raw) ? raw : [];
+            if (!Array.isArray(raw)) {
+              logger.warn('[addTag] Unexpected schema in localStorage key "conversations"; clearing key.');
+              localStorage.removeItem("conversations");
+            }
+          } catch {
+            logger.warn('[addTag] Malformed JSON in localStorage key "conversations"; clearing key.');
+            localStorage.removeItem("conversations");
+          }
           const index = conversations.findIndex(
             (c: Conversation) => c.id === conversationId,
           );
@@ -1207,9 +1202,18 @@ const chatSlice = createSlice({
         conversation.tags = conversation.tags.filter((t) => t !== tag);
         // Persist to localStorage
         if (typeof window !== "undefined") {
-          const conversations = JSON.parse(
-            localStorage.getItem("conversations") || "[]",
-          );
+          let conversations: Conversation[] = [];
+          try {
+            const raw = JSON.parse(localStorage.getItem("conversations") || "[]");
+            conversations = Array.isArray(raw) ? raw : [];
+            if (!Array.isArray(raw)) {
+              logger.warn('[removeTag] Unexpected schema in localStorage key "conversations"; clearing key.');
+              localStorage.removeItem("conversations");
+            }
+          } catch {
+            logger.warn('[removeTag] Malformed JSON in localStorage key "conversations"; clearing key.');
+            localStorage.removeItem("conversations");
+          }
           const index = conversations.findIndex(
             (c: Conversation) => c.id === conversationId,
           );
@@ -1249,11 +1253,15 @@ const chatSlice = createSlice({
     },
     setOnlineStatus: (state, action: PayloadAction<boolean>) => {
       state.isOnline = action.payload;
+      // Offline: whatever is on screen is cached until a live response arrives again (#289)
+      if (!action.payload) state.dataSource = "cached";
     },
     queueMessage: (
       state,
       action: PayloadAction<{ id: string; query: string }>,
     ) => {
+      // The same queued message delivered twice (e.g. a repeated event) is kept once (#290)
+      if (state.messageQueue.some((msg) => msg.id === action.payload.id)) return;
       state.messageQueue.push({
         id: action.payload.id,
         query: action.payload.query,
@@ -1302,9 +1310,23 @@ const chatSlice = createSlice({
         const savedQueue = localStorage.getItem("messageQueue");
         if (savedQueue) {
           try {
-            state.messageQueue = JSON.parse(savedQueue);
-          } catch (error) {
-            console.error("Failed to parse message queue:", error);
+            const parsed = JSON.parse(savedQueue);
+            if (Array.isArray(parsed)) {
+              // Drop entries older than OFFLINE_QUEUE_TTL_MS so stale prompts are never replayed (#290)
+              const fresh = parsed.filter((msg) => !isQueuedMessageExpired(msg));
+              state.messageQueue = fresh;
+              if (fresh.length !== parsed.length) {
+                persistOfflineStorage("messageQueue", fresh, "queued message");
+              }
+            } else {
+              // Unexpected schema (e.g. object from a schema change) — clear only this key.
+              logger.warn('[loadMessageQueue] Unexpected schema in localStorage key "messageQueue"; clearing key and recovering to empty queue.');
+              localStorage.removeItem("messageQueue");
+              state.messageQueue = [];
+            }
+          } catch {
+            logger.warn('[loadMessageQueue] Malformed JSON in localStorage key "messageQueue"; clearing key and recovering to empty queue.');
+            localStorage.removeItem("messageQueue");
             state.messageQueue = [];
           }
         }
@@ -1336,9 +1358,26 @@ const chatSlice = createSlice({
         state.streamingResponse.text = action.payload.text;
       }
     },
+    /** Record a sanitized tool category for the in-flight request (#679); late events are ignored. */
+    toolActivityUpdate: (
+      state,
+      action: PayloadAction<{ requestId: string; activity: ToolActivityItem }>,
+    ) => {
+      if (state.toolActivity?.requestId === action.payload.requestId) {
+        state.toolActivity.items = mergeToolActivity(state.toolActivity.items, action.payload.activity);
+      }
+    },
+    /** Show another stored answer for the same prompt (#678). */
+    setActiveResponseVersion: (state, action: PayloadAction<{ messageId: string; index: number }>) => {
+      const index = state.messages.findIndex((m) => m.id === action.payload.messageId);
+      if (index === -1) return;
+      state.messages[index] = selectResponseVersion(state.messages[index], action.payload.index);
+      persistCurrentHistory(state);
+    },
     /** Merge server-delivered messages (live or resynced) with dedupe against local/optimistic copies (#277). */
     mergeSyncedMessages: (state, action: PayloadAction<ChatMessage[]>) => {
       state.messages = mergeIncomingMessages(state.messages, action.payload);
+      markLive(state);
       for (const message of action.payload) {
         const optimisticId = message.metadata?.optimisticId ?? message.metadata?.tempId;
         if (optimisticId) {
@@ -1360,6 +1399,29 @@ const chatSlice = createSlice({
       state.messages.push(serverMessage);
       state.messages = sortMessagesByTimestamp(state.messages);
     },
+    openThread: (state, action: PayloadAction<string>) => {
+      state.activeThread = {
+        rootMessageId: action.payload,
+        replies: [],
+        isTyping: false,
+      };
+    },
+    closeThread: (state) => {
+      state.activeThread = null;
+    },
+    addReply: (state, action: PayloadAction<ChatMessage>) => {
+      if (!state.activeThread) return;
+      state.activeThread.replies.push(action.payload);
+      const rootMessage = state.messages.find(
+        (message) => message.id === state.activeThread?.rootMessageId,
+      );
+      if (rootMessage) {
+        rootMessage.replyCount = (rootMessage.replyCount ?? 0) + 1;
+      }
+    },
+    setThreadTyping: (state, action: PayloadAction<boolean>) => {
+      if (state.activeThread) state.activeThread.isTyping = action.payload;
+    },
   },
   extraReducers: (builder) => {
     builder
@@ -1376,6 +1438,8 @@ const chatSlice = createSlice({
         state.historyError = null;
       })
       .addCase(fetchChatHistory.fulfilled, (state, action) => {
+        // Reconciled with the server; messages are merged by id, so no duplicates (#289)
+        markLive(state);
         state.historyStatus = "succeeded";
         state.messages = mergeMessagesById(state.messages, action.payload.messages);
         state.historyCursor = action.payload.nextCursor;
@@ -1435,6 +1499,7 @@ const chatSlice = createSlice({
         state.isTyping = true;
         state.error = null;
         state.streamingResponse = { requestId: action.meta.requestId, text: "" };
+        state.toolActivity = { requestId: action.meta.requestId, items: [] };
 
         const query = typeof action.meta.arg === 'string' ? action.meta.arg : action.meta.arg.query;
         const tempId = typeof action.meta.arg === 'object' && action.meta.arg.tempId
@@ -1478,15 +1543,20 @@ const chatSlice = createSlice({
         state.pendingMessages.add(tempId);
       })
       .addCase(sendMessage.fulfilled, (state, action) => {
+        markLive(state);
         state.isLoading = false;
         state.isTyping = false;
         state.currentConversation = action.payload.conversation;
         if (action.payload.conversation?.id) {
           clearChatDraft(action.payload.conversation.id);
+        }
         // The final agent message replaces the streamed preview in the same update, so the
         // reply is never shown twice (#261)
         if (state.streamingResponse?.requestId === action.meta.requestId) {
           state.streamingResponse = null;
+        }
+        if (state.toolActivity?.requestId === action.meta.requestId) {
+          state.toolActivity = null;
         }
 
         // Debug logging to see what the server is returning
@@ -1589,6 +1659,9 @@ const chatSlice = createSlice({
         if (state.streamingResponse?.requestId === action.meta.requestId) {
           state.streamingResponse = null;
         }
+        if (state.toolActivity?.requestId === action.meta.requestId) {
+          state.toolActivity = null;
+        }
 
         // The conversation was deleted mid-request: nothing to show or mark as failed (#269)
         if (action.payload === CONVERSATION_DELETED) {
@@ -1685,27 +1758,69 @@ const chatSlice = createSlice({
         state.isTyping = false;
         const index = state.messages.findIndex((message) => message.id === action.payload.agentId);
         if (index !== -1) {
-          state.messages[index] = {
-            ...state.messages[index],
+          const result = action.payload.response.result;
+          // The regenerated answer becomes a new version; earlier answers stay switchable (#678)
+          state.messages[index] = addResponseVersion(state.messages[index], {
             content: action.payload.content,
-            metadata: {
-              ...state.messages[index].metadata,
-              status: "success",
-              success: action.payload.response.result.success,
-              error: action.payload.response.result.error,
-              executionTrace: action.payload.response.result.executionTrace,
-            },
-          };
+            createdAt: new Date().toISOString(),
+            success: result.success,
+            error: result.error,
+            executionTrace: result.executionTrace,
+            // Each version keeps its own citations (#674)
+            sources: normalizeSourceReferences(result.sources ?? result.citations),
+            truncated: isTruncatedResult(result) || undefined,
+            requestId: result.requestId ?? state.messages[index].metadata?.requestId,
+          });
+          persistCurrentHistory(state);
         }
       })
       .addCase(regenerateLastResponse.rejected, (state, action) => {
         state.isLoading = false;
         state.isTyping = false;
-        if (action.payload === ABORT_ERROR || action.payload === "busy" || action.payload === "inactive") {
+        if (action.payload === ABORT_ERROR || action.payload === "busy" || action.payload === "inactive" || action.meta.condition) {
           state.error = null;
           return;
         }
         state.error = action.payload as string;
+      })
+
+      .addCase(continueResponse.pending, (state, action) => {
+        state.isLoading = true;
+        state.isTyping = true;
+        state.error = null;
+        state.continuingMessageId = action.meta.arg;
+      })
+      .addCase(continueResponse.fulfilled, (state, action) => {
+        state.isLoading = false;
+        state.isTyping = false;
+        state.continuingMessageId = null;
+        const index = state.messages.findIndex((m) => m.id === action.payload.messageId);
+        if (index === -1) return;
+        const message = state.messages[index];
+        const result = action.payload.response.result;
+        const nextSources = normalizeSourceReferences(result.sources ?? result.citations);
+        state.messages[index] = syncActiveVersion({
+          ...message,
+          content: appendContinuation(String(message.content ?? ""), String(result.data)),
+          metadata: {
+            ...message.metadata,
+            // Still truncated: the user can continue again from the new request
+            truncated: isTruncatedResult(result) || undefined,
+            requestId: result.requestId ?? message.metadata?.requestId,
+            sources: nextSources.length ? [...(message.metadata?.sources ?? []), ...nextSources] : message.metadata?.sources,
+          },
+        });
+        persistCurrentHistory(state);
+      })
+      .addCase(continueResponse.rejected, (state, action) => {
+        state.isLoading = false;
+        state.isTyping = false;
+        state.continuingMessageId = null;
+        if (action.payload === ABORT_ERROR || action.payload === "busy" || action.payload === "not continuable") {
+          return;
+        }
+        // The partial reply stays as it was; the user can try continuing again
+        state.error = (action.payload as string) ?? "Could not continue the response";
       })
 
       // ── sendVoiceMessage ───────────────────────────────────────────────────
@@ -1734,7 +1849,7 @@ const chatSlice = createSlice({
       })
       .addCase(sendVoiceMessage.rejected, (state, action) => {
         state.isLoading = false;
-        state.error = action.payload as string;
+        state.error = action.meta.condition ? null : (action.payload as string);
       });
   },
 });
@@ -1750,6 +1865,7 @@ export const {
   setCurrentConversation,
   setTyping,
   updateMessage,
+  setMessageFeedback,
   removeMessage,
   updateAgentStatus,
   setAgentConnected,
@@ -1761,6 +1877,7 @@ export const {
   saveConversationLocally,
   loadConversationsLocally,
   deleteConversationLocally,
+  restoreConversationLocally,
   addTag,
   removeTag,
   setSelectedTags,
@@ -1777,6 +1894,12 @@ export const {
   resolveOptimisticUpdate,
   setMessageDelivery,
   streamingDelta,
+  toolActivityUpdate,
+  setActiveResponseVersion,
   mergeSyncedMessages,
+  openThread,
+  closeThread,
+  addReply,
+  setThreadTyping,
 } = chatSlice.actions;
 export default chatSlice.reducer;
