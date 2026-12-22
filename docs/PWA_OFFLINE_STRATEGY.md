@@ -33,3 +33,16 @@ This application uses standard Service Worker registration to provide basic offl
 - When storage reaches quota, the client catches the quota exception, removes only expired offline data (older queued messages or stale chat history and expired voice entries), and retries the write.
 - If the browser still refuses to persist the data, the UI surfaces a clear message stating that the offline content is unavailable rather than failing silently, including when a stored voice clip has been evicted or cannot be decoded by the browser.
 - Persisted queue entries are owner-scoped: the hook records the authenticated user id when queueing and refuses to replay the global `messageQueue` unless every entry belongs to the current user. Legacy rows with no recorded owner, and all rows after a sign-out or account switch, are removed with a clear notice instead of being sent under the wrong account (`src/hooks/offlineQueueOwnership.ts`).
+
+## 4. Offline action queue (#280)
+
+Only operations that are safe to run later are queued while the device is offline. The queue is an allowlist (`QUEUEABLE_OFFLINE_ACTIONS` in `src/utils/offlineActions.ts`), so anything not listed is refused by default.
+
+| Action kind | Queued offline? | Why |
+| --- | --- | --- |
+| `chat_message` | Yes | A plain chat query; replaying it sends the message the user typed. |
+| `payment`, `transaction_signing` | No | Must be an explicit, current user action. |
+| `wallet_connection`, `contact_mutation`, `account_change` | No | Stateful or non-idempotent; retry while online. |
+
+- `useOfflineQueue().queueMessageForSending(query, kind)` returns `null` and shows the reason for a refused kind; it never touches the queue.
+- Replay is single-flight (see above); `useOfflineQueue().replayOutcome` reports `{ sent, failed, errors }` for the last replay.
