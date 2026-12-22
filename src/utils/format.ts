@@ -717,3 +717,129 @@ export function groupMessagesByDay<T extends { timestamp?: string | null }>(
     messages: msgs,
   }));
 }
+
+export const CHAT_DRAFTS_STORAGE_KEY = 'chat_drafts';
+const MAX_CHAT_DRAFTS = 20;
+const MAX_CHAT_DRAFT_HISTORY = 10;
+
+export interface ChatDraftSnapshot {
+  text: string;
+  updatedAt: number;
+}
+
+export interface ChatDraftEntry extends ChatDraftSnapshot {
+  history?: ChatDraftSnapshot[];
+}
+
+export type ChatDraftMap = Record<string, ChatDraftEntry>;
+
+function isChatDraftSnapshot(value: unknown): value is ChatDraftSnapshot {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as ChatDraftSnapshot).text === 'string' &&
+    typeof (value as ChatDraftSnapshot).updatedAt === 'number'
+  );
+}
+
+export function readChatDrafts(): ChatDraftMap {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(CHAT_DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+
+    return Object.fromEntries(
+      Object.entries(parsed).flatMap(([conversationId, value]) => {
+        if (!isChatDraftSnapshot(value)) return [];
+        const history = Array.isArray(value.history)
+          ? value.history.filter(isChatDraftSnapshot).slice(-MAX_CHAT_DRAFT_HISTORY)
+          : undefined;
+        return [[conversationId, { ...value, ...(history?.length ? { history } : {}) }]];
+      }),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function writeChatDrafts(drafts: ChatDraftMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CHAT_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+  } catch {
+    // Storage can be unavailable or full; keep the composer usable.
+  }
+}
+
+export function pruneChatDrafts(drafts: ChatDraftMap, activeConversationId?: string | null): ChatDraftMap {
+  const recent = Object.entries(drafts)
+    .sort(([, left], [, right]) => right.updatedAt - left.updatedAt)
+    .slice(0, MAX_CHAT_DRAFTS);
+  const pruned = Object.fromEntries(recent);
+  if (activeConversationId && drafts[activeConversationId]) {
+    pruned[activeConversationId] = drafts[activeConversationId];
+  }
+  return pruned;
+}
+
+export function getChatDraft(conversationId: string): string {
+  return readChatDrafts()[conversationId]?.text ?? '';
+}
+
+export function getChatDraftHistory(conversationId: string): ChatDraftSnapshot[] {
+  return readChatDrafts()[conversationId]?.history ?? [];
+}
+
+export function setChatDraft(conversationId: string, text: string, updatedAt = Date.now()): void {
+  if (!conversationId) return;
+  const drafts = readChatDrafts();
+  if (!text) {
+    clearChatDraft(conversationId);
+    return;
+  }
+  drafts[conversationId] = { ...drafts[conversationId], text, updatedAt };
+  writeChatDrafts(pruneChatDrafts(drafts, conversationId));
+}
+
+export function archiveChatDraft(conversationId: string, text: string, updatedAt = Date.now()): void {
+  if (!conversationId || !text.trim()) return;
+  const drafts = readChatDrafts();
+  const draft = drafts[conversationId] ?? { text: '', updatedAt };
+  const history = draft.history ?? [];
+  if (history.at(-1)?.text === text) return;
+  drafts[conversationId] = {
+    ...draft,
+    history: [...history, { text, updatedAt }].slice(-MAX_CHAT_DRAFT_HISTORY),
+  };
+  writeChatDrafts(pruneChatDrafts(drafts, conversationId));
+}
+
+export function clearChatDraft(conversationId: string): void {
+  if (!conversationId) return;
+  const drafts = readChatDrafts();
+  const draft = drafts[conversationId];
+  if (!draft) return;
+  if (draft.history?.length) {
+    drafts[conversationId] = { ...draft, text: '', updatedAt: Date.now() };
+  } else {
+    delete drafts[conversationId];
+  }
+  writeChatDrafts(drafts);
+}
+
+export function clearChatDraftHistory(conversationId: string): void {
+  if (!conversationId) return;
+  const drafts = readChatDrafts();
+  const draft = drafts[conversationId];
+  if (!draft) return;
+  if (draft.text) {
+    const current = { ...draft };
+    delete current.history;
+    drafts[conversationId] = current;
+  } else {
+    delete drafts[conversationId];
+  }
+  writeChatDrafts(drafts);
+}
