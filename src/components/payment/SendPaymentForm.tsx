@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { PAYMENT_DRAFTS_STORAGE_KEY } from '@/utils/format';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -75,6 +75,7 @@ interface SendPaymentFormProps {
   onBalanceRefresh?: () => Promise<void> | void;
   contacts: Array<Contact | ContactSelection>;
   isLoading?: boolean;
+  isOnline?: boolean;
   defaultTokenType?: TokenType;
 /**
    * The signed-in wallet address. When provided, the form warns the user if the
@@ -97,8 +98,6 @@ export const SendPaymentForm: React.FC<SendPaymentFormProps> = ({
   defaultTokenType = 'XLM',
   senderAddress,
   initialContactId,
-senderAddress,
-  initialContactId,
   initialPaymentUri,
   scannedData,
 }) => {
@@ -113,7 +112,8 @@ senderAddress,
       trigger('amount');
     }
     if (scannedData.tokenType) {
-      setValue('tokenType', scannedData.tokenType as any);
+      const tokenType = SUPPORTED_ASSETS.find((token) => token === scannedData.tokenType);
+      if (tokenType) setValue('tokenType', tokenType);
     }
     if (scannedData.memo) {
       setValue('memoType', scannedData.memoType || 'text');
@@ -165,7 +165,6 @@ senderAddress,
     getValues,
     reset,
     trigger,
-    clearErrors,
   } = useForm<SendPaymentRequest>({
     resolver: zodResolver(sendPaymentSchema),
     shouldFocusError: true,
@@ -178,7 +177,6 @@ senderAddress,
   const watchedToken = watch('tokenType');
   const watchedMemoType = watch('memoType');
   const watchedMemo = watch('memo');
-  const memoTypeRegistration = register('memoType');
   const watchedRecipient = watch('recipientAddress');
   const watchedAmount = watch('amount');
   const hasPaymentDraft = Boolean(watchedRecipient?.trim() || watchedAmount);
@@ -239,19 +237,6 @@ useEffect(() => {
     }, 300);
     return () => clearTimeout(timer);
   }, [watchedRecipient, watchedAmount, watchedToken, watchedMemoType, watchedMemo, hasPaymentDraft]);
-
-  useEffect(() => {
-    if (!isOnline) {
-      wasOfflineRef.current = true;
-      return;
-    }
-    if (wasOfflineRef.current && hasPaymentDraft) {
-      setRetryAvailable(true);
-    }
-    wasOfflineRef.current = false;
-  }, [isOnline, hasPaymentDraft]);
-
-
 
   const applyContactSelection = (contact: ContactSelection) => {
     setSelectedContact(contact);
@@ -379,14 +364,9 @@ const applyPaymentUri = (value: string) => {
       return;
     }
 
-    const sanitizedData: SendPaymentRequest = {
-      ...data,
-      memo: data.memoType === 'none' ? undefined : data.memo?.trim() || undefined,
-    };
     const now = new Date();
     const network = getStellarNetwork();
     const account = senderAddress?.trim() || null;
-    setReviewPayment(sanitizedData);
     setQuoteCreatedAt(now.toISOString());
     setQuoteExpiresAt(new Date(now.getTime() + 5 * 60 * 1000).toISOString());
     setQuoteAccount(account);
@@ -474,24 +454,8 @@ const applyPaymentUri = (value: string) => {
     setStatusCheckMessage(null);
     setAnnouncement({ text: 'Sending payment…', tone: 'polite' });
     try {
-const result = await onSubmit(payment, key);
-      if (result) {
-        setPaymentResult(result);
-      }
-      if (result && isPaymentOutcomeUnknown(result.status)) {
-        setStatusCheckMessage('Submission outcome is uncertain. Check status before retrying.');
-        setRetryAvailable(true);
-      } else {
-        setPaymentResult(result ?? null);
-        setPaymentPhase('editing');
-        setReviewPayment(null);
-        setIdempotencyKey(null);
-      }
-    } catch (error: unknown) {
-      setPaymentError(error instanceof Error ? error.message : 'Payment could not be submitted.');
+      const result = await onSubmit(payment, key);
       applySubmissionResult(result);
-      toast.success('Payment sent successfully');
-      closeReview();
     } catch (error: unknown) {
       if (isPaymentOutcomeUnknown(error) || error instanceof PaymentOutcomeUnknownError) {
         setPaymentPhase('uncertain');
@@ -502,7 +466,7 @@ const result = await onSubmit(payment, key);
         );
         setAnnouncement({ text: 'Payment status is uncertain. Check its status before retrying.', tone: 'assertive' });
       } else {
-        const message = error instanceof Error ? error.message : (error as any)?.message || 'Failed to submit payment';
+        const message = error instanceof Error ? error.message : 'Failed to submit payment';
         setPaymentResult(null);
         setPaymentError(message);
         setPaymentPhase('failed');
@@ -511,7 +475,7 @@ const result = await onSubmit(payment, key);
         if (typeof navigator !== 'undefined' && !navigator.onLine) setRetryAvailable(true);
       }
     }
-};
+  };
 
   const confirmPayment = () => {
     if (!reviewPayment || !idempotencyKey) return;
@@ -535,6 +499,29 @@ const result = await onSubmit(payment, key);
 
   const handleCheckStatus = async () => {
     if (!idempotencyKey || !onCheckStatus || isCheckingStatus) return;
+    setIsCheckingStatus(true);
+    setStatusCheckMessage(null);
+    try {
+      const result = await onCheckStatus(idempotencyKey);
+      setPaymentResult(result);
+      if (result.status === 'confirmed') {
+        setPaymentPhase('success');
+        setPaymentError(null);
+        void refreshBalanceAfterConfirmation();
+      } else if (result.status === 'failed') {
+        setPaymentPhase('failed');
+        setPaymentError(result.message || 'The payment failed.');
+      } else if (result.status === 'not_found') {
+        setPaymentPhase('uncertain');
+        setStatusCheckMessage('No payment record was found yet. Keep checking; do not submit again.');
+      } else {
+        setPaymentPhase('submitting');
+        setStatusCheckMessage('The payment is still awaiting confirmation.');
+      }
+    } catch (error: unknown) {
+      setStatusCheckMessage(
+        error instanceof Error ? error.message : 'Payment status is unavailable.',
+      );
     } finally {
       setIsCheckingStatus(false);
     }

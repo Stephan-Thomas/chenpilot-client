@@ -8,6 +8,7 @@ import { getBalance } from '@/store/slices/accountSlice';
 import { ChatLayout } from '@/components/layout/ChatLayout';
 import { OfflineIndicator } from '@/components/chat/OfflineIndicator';
 import SendPaymentForm from '@/components/payment/SendPaymentForm';
+import BatchPaymentForm from '@/components/payment/BatchPaymentForm';
 import { PaymentStatusResult, PaymentSubmissionResult, SendPaymentRequest } from '@/types';
 import apiService from '@/services/api';
 import { StellarNetworkBadge } from '@/components/wallet/StellarNetworkBadge';
@@ -16,13 +17,11 @@ import { Button } from '@/components/ui/Button';
 import { buildLoginUrl, getCurrentPath } from '@/utils/authRedirect';
 
 export default function SendPaymentPage() {
+  const [multipleRecipients, setMultipleRecipients] = React.useState(false);
+  const [batchWorkflowLocked, setBatchWorkflowLocked] = React.useState(false);
   const router = useRouter();
   const searchParams = useSearchParams();
 const initialContactId = searchParams.get('contactId') ?? undefined;
-  const initialAddress = searchParams.get('address') ?? undefined;
-  const initialAmount = searchParams.get('amount') ?? undefined;
-  const initialAssetCode = searchParams.get('assetCode') ?? undefined;
-  const initialMemo = searchParams.get('memo') ?? undefined;
   const initialPaymentUri = searchParams.get('paymentUri') ?? searchParams.get('uri') ?? undefined;
   const dispatch = useAppDispatch();
   const { isAuthenticated, user } = useAppSelector((state) => state.auth);
@@ -100,19 +99,48 @@ const initialContactId = searchParams.get('contactId') ?? undefined;
         {/* Content */}
         <div className="flex-1 overflow-y-auto">
           <div className="max-w-4xl mx-auto px-4 py-8">
-            <SendPaymentForm
-              onSubmit={handleSendPayment}
-              onCheckStatus={handleCheckPaymentStatus}
-              onBalanceRefresh={async () => { await dispatch(getBalance()).unwrap(); }}
-              contacts={contacts}
-              isLoading={contactsLoading}
-              isOnline={isOnline}
-initialContactId={undefined}
-              initialPaymentUri={initialPaymentUri}
-              // Pass the sender's address so the form can warn about
-              // accidental self-transfers.  This is a UX guard only.
-              senderAddress={user?.address}
-            />
+            <div className="mb-6 flex gap-2" role="group" aria-label="Payment workflow">
+<Button
+  type="button"
+  variant={multipleRecipients ? 'secondary' : 'primary'}
+  aria-pressed={!multipleRecipients}
+  disabled={batchWorkflowLocked}
+  onClick={() => setMultipleRecipients(false)}
+>
+  Single payment
+</Button>
+<Button
+  type="button"
+  variant={multipleRecipients ? 'primary' : 'secondary'}
+  aria-pressed={multipleRecipients}
+  disabled={batchWorkflowLocked}
+  onClick={() => setMultipleRecipients(true)}
+>
+  Multiple recipients
+</Button>
+            </div>
+            {multipleRecipients ? (
+<BatchPaymentForm
+  onSubmit={handleSendPayment}
+  onCheckStatus={handleCheckPaymentStatus}
+  onBalanceRefresh={async () => { await dispatch(getBalance()).unwrap(); }}
+  isOnline={isOnline}
+  senderAddress={user?.address}
+  onWorkflowLockedChange={setBatchWorkflowLocked}
+/>
+            ) : (
+<SendPaymentForm
+  onSubmit={handleSendPayment}
+  onCheckStatus={handleCheckPaymentStatus}
+  onBalanceRefresh={async () => { await dispatch(getBalance()).unwrap(); }}
+  contacts={contacts}
+  isLoading={contactsLoading}
+  isOnline={isOnline}
+  initialContactId={initialContactId}
+  initialPaymentUri={initialPaymentUri}
+  senderAddress={user?.address}
+/>
+            )}
           </div>
         </div>
       </div>
