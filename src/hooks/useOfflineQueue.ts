@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useRef } from 'react';
+import { useEffect, useCallback, useRef, useState } from 'react';
 import { useAppDispatch, useAppSelector } from '@/store';
 import {
   queueMessage,
@@ -11,12 +11,22 @@ import {
   partitionQueueByOwner,
   rememberOfflineQueueOwner,
 } from './offlineQueueOwnership';
+import { offlineQueueRefusal, type OfflineActionKind } from '@/utils/offlineActions';
 import toast from 'react-hot-toast';
+
+/** Result of the most recent attempt to replay the offline queue. */
+export interface OfflineReplayOutcome {
+  sent: number;
+  failed: number;
+  /** Failure message for each queued item that could not be sent. */
+  errors: string[];
+}
 
 export const useOfflineQueue = () => {
   const dispatch = useAppDispatch();
   const { isOnline, messageQueue, error } = useAppSelector((state) => state.chat);
-  const userId = useAppSelector((state) => state.auth.user?.id ?? null);
+  const userId = useAppSelector((state) => state.auth?.user?.id ?? null);
+  const [replayOutcome, setReplayOutcome] = useState<OfflineReplayOutcome | null>(null);
 
   useEffect(() => {
     if (error && /offline .*unavailable|browser storage is full|expired offline data/i.test(error)) {
@@ -45,6 +55,7 @@ export const useOfflineQueue = () => {
 
       let sent = 0;
       let failed = 0;
+      const errors: string[] = [];
 
       for (const queuedMsg of owned) {
         // Never replay a stale prompt (#290)
@@ -65,9 +76,12 @@ export const useOfflineQueue = () => {
           dispatch(dequeueMessage(queuedMsg.id));
           failed += 1;
           const errorMsg = error instanceof Error ? error.message : String(error);
+          errors.push(errorMsg);
           toast.error(`Failed to send queued message: ${errorMsg}`);
         }
       }
+
+      setReplayOutcome({ sent, failed, errors });
 
       if (sent > 0) {
         toast.success(`Sent ${sent} queued message${sent !== 1 ? 's' : ''}.`);
@@ -93,7 +107,13 @@ export const useOfflineQueue = () => {
   }, [isOnline, messageQueue, processQueue]);
 
   const queueMessageForSending = useCallback(
-    (query: string) => {
+    (query: string, kind: OfflineActionKind = 'chat_message') => {
+      // Only allowlisted kinds are queued; anything else is refused with a reason.
+      const refusal = offlineQueueRefusal(kind);
+      if (refusal) {
+        toast.error(refusal);
+        return null;
+      }
       const msgId = `queued_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
       rememberOfflineQueueOwner(userId);
       dispatch(
@@ -112,5 +132,6 @@ export const useOfflineQueue = () => {
     messageQueue,
     queueMessageForSending,
     processQueue,
+    replayOutcome,
   };
 };

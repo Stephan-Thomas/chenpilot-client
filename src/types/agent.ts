@@ -1,4 +1,7 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- loose agent/test payload types */
 // Agent-specific types for Chenpilot experimental integration
+
+import type { ExecutionTrace } from "./index";
 
 export interface AgentQueryRequest {
   userId: string;
@@ -8,6 +11,27 @@ export interface AgentQueryRequest {
    * backend can deduplicate it (idempotency key) and answer `GET /query/:clientRequestId/status`.
    */
   clientRequestId?: string;
+  /**
+   * Per-conversation response style (#676). Omitted when every option is the default, so
+   * backends that do not support it see the same request as before.
+   */
+  responseStyle?: ResponseStyleRequest;
+  /**
+   * Continue a reply that the backend reported as truncated (#677). `query` then holds a short
+   * continuation instruction, not the user's original prompt.
+   */
+  continuation?: { requestId: string };
+  /**
+   * Set when the user reviewed and confirmed a request that may change account or application
+   * state (#680). Omitted for read-only requests.
+   */
+  actionConfirmed?: boolean;
+}
+
+/** Bounded response-style options sent with a query (#676). */
+export interface ResponseStyleRequest {
+  length?: 'concise' | 'detailed';
+  format?: 'bullets' | 'prose';
 }
 
 /**
@@ -60,8 +84,21 @@ export interface AgentQueryResponse {
     diagnostics?: {
       correlationId: string;
     };
+    executionTrace?: ExecutionTrace;
     /** True when the query looked like a state-changing action (transfer, swap, ...). */
     stateChanging?: boolean;
+    /**
+     * Citations for supported answers (#674). Untrusted: validated by
+     * `normalizeSourceReferences` before display. `citations` is accepted as an alias.
+     */
+    sources?: unknown;
+    citations?: unknown;
+    executionTrace?: import('./index').ExecutionTrace;
+    /** The reply was cut off by an output limit and can be continued (#677). */
+    truncated?: boolean;
+    /** Why generation stopped; `length`/`max_tokens` mean the reply was truncated (#677). */
+    finishReason?: string;
+    stopReason?: string;
     transactionHash?: string;
     metadata?: {
       type?: 'defi' | 'wallet' | 'contact' | 'general';

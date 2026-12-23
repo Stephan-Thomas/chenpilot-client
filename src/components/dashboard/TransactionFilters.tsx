@@ -7,12 +7,14 @@ import { X } from 'lucide-react';
 
 interface TransactionFiltersProps {
   filters: TransactionFilters;
+  activeAccountAddress?: string | null;
   onFilterChange: (filters: Partial<TransactionFilters>) => void;
   onClearFilters: () => void;
 }
 
 export default function TransactionFilterComponent({
   filters,
+  activeAccountAddress,
   onFilterChange,
   onClearFilters,
 }: TransactionFiltersProps) {
@@ -22,7 +24,8 @@ export default function TransactionFilterComponent({
     filters.direction !== 'all' ||
     filters.status !== 'all' ||
     filters.startDate !== '' ||
-    filters.endDate !== '';
+    filters.endDate !== '' ||
+    filters.accountAddress !== 'all';
 
   return (
     <Card className="p-4 space-y-4">
@@ -39,7 +42,21 @@ export default function TransactionFilterComponent({
         )}
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-7 gap-3">
+        {activeAccountAddress && (
+          <div className="flex flex-col space-y-1">
+            <label className="text-xs font-medium text-gray-400">Wallet account</label>
+            <select
+              aria-label="Wallet account"
+              value={filters.accountAddress}
+              onChange={(event) => onFilterChange({ accountAddress: event.target.value })}
+              className="px-2 py-1.5 bg-gray-900 border border-gray-700 rounded text-xs text-white hover:border-gray-500 transition-colors focus:outline-none focus:border-blue-500"
+            >
+              <option value="all">All wallet accounts</option>
+              <option value={activeAccountAddress}>Active: {activeAccountAddress.slice(0, 8)}…</option>
+            </select>
+          </div>
+        )}
         {/* Type Filter */}
         <div className="flex flex-col space-y-1">
           <label className="text-xs font-medium text-gray-400">Type</label>
@@ -123,6 +140,60 @@ export default function TransactionFilterComponent({
             className="px-2 py-1.5 bg-gray-900 border border-gray-700 rounded text-xs text-white hover:border-gray-500 transition-colors focus:outline-none focus:border-blue-500"
           />
         </div>
+      </div>
+
+      {/* Date Range Shortcuts */}
+      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-800">
+        <span className="text-xs text-gray-400 mr-1">Quick ranges:</span>
+        <button
+          type="button"
+          onClick={() => {
+            const now = new Date();
+            const start = new Date(now.getFullYear(), now.getMonth(), 1);
+            const formatDate = (d: Date) => d.toISOString().split('T')[0];
+            onFilterChange({ startDate: formatDate(start), endDate: formatDate(now) });
+          }}
+          className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-xs text-gray-300 transition-colors"
+        >
+          This Month
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const now = new Date();
+            const start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+            const end = new Date(now.getFullYear(), now.getMonth(), 0);
+            const formatDate = (d: Date) => d.toISOString().split('T')[0];
+            onFilterChange({ startDate: formatDate(start), endDate: formatDate(end) });
+          }}
+          className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-xs text-gray-300 transition-colors"
+        >
+          Previous Month
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const now = new Date();
+            const start = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+            const formatDate = (d: Date) => d.toISOString().split('T')[0];
+            onFilterChange({ startDate: formatDate(start), endDate: formatDate(now) });
+          }}
+          className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-xs text-gray-300 transition-colors"
+        >
+          Last 7 Days
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const now = new Date();
+            const start = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+            const formatDate = (d: Date) => d.toISOString().split('T')[0];
+            onFilterChange({ startDate: formatDate(start), endDate: formatDate(now) });
+          }}
+          className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-xs text-gray-300 transition-colors"
+        >
+          Last 30 Days
+        </button>
       </div>
     </Card>
   );

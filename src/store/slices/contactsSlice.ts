@@ -3,6 +3,7 @@ import { Contact, ContactsState, CreateContactRequest, UpdateContactRequest } fr
 import apiService from '@/services/api';
 import { PAGINATION } from '@/constants';
 import { normalizeContactAddress } from '@/utils/validation';
+import { isContactArchived } from '@/utils/contactArchive';
 
 export const paginateContacts = (
   contacts: Contact[],
@@ -16,24 +17,16 @@ export const hasContactAddressChanged = (savedAddress: string, proposedAddress: 
   proposedAddress.trim() !== savedAddress;
 
 export const filterContacts = (contacts: Contact[], searchTerm: string): Contact[] => {
+  const activeContacts = contacts.filter((contact) => !isContactArchived(contact));
   const normalizedTerm = searchTerm.trim().toLowerCase();
-  if (!normalizedTerm) return contacts;
+  if (!normalizedTerm) return activeContacts;
 
-  return contacts.filter((contact) =>
+  return activeContacts.filter((contact) =>
     contact.name.toLowerCase().includes(normalizedTerm) ||
     contact.address.toLowerCase().includes(normalizedTerm) ||
     (contact.note ?? '').toLowerCase().includes(normalizedTerm)
   );
 };
-
-interface ContactsState {
-  list: Contact[];
-  isLoading: boolean;
-  error: string | null;
-  selectedContact: Contact | null;
-  /** Contacts optimistically removed pending backend confirmation. */
-  pendingDeletion: Contact[];
-}
 
 const initialState: ContactsState = {
   list: [],
@@ -57,9 +50,13 @@ const initialState: ContactsState = {
 // Async thunks
 // ---------------------------------------------------------------------------
 
+const OFFLINE_REJECT_MESSAGE = 'You are offline. Contact changes are unavailable until connectivity returns.';
+const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
 export const getContacts = createAsyncThunk(
   'contacts/getContacts',
   async (_, { rejectWithValue, signal }) => {
+    if (isOffline()) return rejectWithValue(OFFLINE_REJECT_MESSAGE);
     try {
       const response = await apiService.getContacts(signal);
       if (!response.success) {
@@ -73,35 +70,13 @@ export const getContacts = createAsyncThunk(
       const message = error instanceof Error ? error.message : 'Failed to load contacts';
       return rejectWithValue(message);
     }
-  },
-    // Mock contacts
-    const mockContacts: Contact[] = [
-      {
-        id: '1',
-        name: 'Mock Contact 1',
-        address: '0x1234567890abcdef',
-        tokenType: 'STRK',
-        note: 'Primary trading account for A/B testing.',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      },
-      {
-        id: '2',
-        name: 'Mock Contact 2',
-        address: '0xabcdef1234567890',
-        tokenType: 'ETH',
-        note: 'Treasury vault for monthly settlements.',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      },
-    ];
-    return mockContacts;
   }
 );
 
 export const createContact = createAsyncThunk(
   'contacts/createContact',
   async (contactData: CreateContactRequest, { rejectWithValue }) => {
+    if (isOffline()) return rejectWithValue(OFFLINE_REJECT_MESSAGE);
     try {
       const response = await apiService.createContact(contactData);
       if (!response.success) {
@@ -112,46 +87,14 @@ export const createContact = createAsyncThunk(
       const message = error instanceof Error ? error.message : 'Failed to create contact';
       return rejectWithValue(message);
     }
-  },
-  async (contactData: CreateContactRequest, { rejectWithValue, getState }) => {
-    const validation = validateContact(contactData);
-    if (!validation.isValid) {
-      const firstError = Object.values(validation.errors)[0] ?? 'Invalid contact data';
-      return rejectWithValue(firstError);
-    }
-    const normalized: CreateContactRequest = {
-      ...contactData,
-      address: normalizeContactAddress(contactData.address),
-    };
 
-    // Duplicate check: same normalized address already exists
-    const state = getState() as { contacts: ContactsState };
-    const existing = state.contacts.list.find(
-      (c) => normalizeContactAddress(c.address) === normalized.address
-    );
-    if (existing) {
-      return rejectWithValue(
-        `"${existing.name}" already uses this address. Edit that contact instead.`
-      );
-    }
-
-    // Mock create contact
-    const mockContact: Contact = {
-      id: `mock_${Date.now()}`,
-      name: contactData.name,
-      address: contactData.address,
-      tokenType: contactData.tokenType,
-      note: contactData.note?.trim() || undefined,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    return mockContact;
   }
 );
 
 export const updateContact = createAsyncThunk(
   'contacts/updateContact',
   async ({ id, data }: { id: string; data: UpdateContactRequest }, { rejectWithValue }) => {
+    if (isOffline()) return rejectWithValue(OFFLINE_REJECT_MESSAGE);
     try {
       const response = await apiService.updateContact(id, data);
       if (!response.success) {
@@ -162,32 +105,14 @@ export const updateContact = createAsyncThunk(
       const message = error instanceof Error ? error.message : 'Failed to update contact';
       return rejectWithValue({ id, message });
     }
-  },
-    const validation = validateUpdateContact(data);
-    if (!validation.isValid) {
-      const firstError = Object.values(validation.errors)[0] ?? 'Invalid contact data';
-      return rejectWithValue(firstError);
-    }
-    const normalized: UpdateContactRequest = data.address
-      ? { ...data, address: normalizeContactAddress(data.address) }
-      : data;
-    // Mock update contact
-    const mockContact: Contact = {
-      id,
-      name: data.name || 'Updated Contact',
-      address: data.address || '0xupdatedaddress',
-      tokenType: data.tokenType || 'STRK',
-      note: data.note?.trim() || undefined,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    return mockContact;
+
   }
 );
 
 export const deleteContact = createAsyncThunk(
   'contacts/deleteContact',
   async (id: string, { rejectWithValue }) => {
+    if (isOffline()) return rejectWithValue(OFFLINE_REJECT_MESSAGE);
     try {
       const response = await apiService.deleteContact(id);
       if (!response.success) {
@@ -272,9 +197,8 @@ const contactsSlice = createSlice({
     clearSelectedContact: (state) => {
       state.selectedContact = null;
     },
-    searchContacts: (_state, _action: PayloadAction<string>) => {
+    searchContacts: () => {
       // Filtering is handled in components/selectors; search term is not persisted in Redux.
-      // Filtering is handled by a selector in the component.
     },
     /**
      * Optimistically hides the contact from the list while the undo window
@@ -388,10 +312,6 @@ const contactsSlice = createSlice({
           state.mutating.delete.push(id);
         }
         delete state.mutationError.delete[id];
-      // Delete Contact (legacy — kept for any direct callers)
-      .addCase(deleteContact.pending, (state) => {
-        state.isLoading = true;
-        state.error = null;
       })
       .addCase(deleteContact.fulfilled, (state, action) => {
         const id = action.payload;
@@ -406,8 +326,7 @@ const contactsSlice = createSlice({
         const { id, message } = action.payload as { id: string; message: string };
         state.mutating.delete = state.mutating.delete.filter((did) => did !== id);
         state.mutationError.delete[id] = message;
-        state.isLoading = false;
-        state.error = action.payload as string;
+        state.error = message;
       })
       // Commit Delete Contact
       .addCase(commitDeleteContact.fulfilled, (state, action) => {
@@ -454,11 +373,6 @@ export const {
   clearCreateError,
   clearUpdateError,
   clearDeleteError,
-  setSelectedContact,
-  clearSelectedContact,
-  searchContacts,
-} = contactsSlice.actions;
-
   setSelectedContact,
   clearSelectedContact,
   searchContacts,
