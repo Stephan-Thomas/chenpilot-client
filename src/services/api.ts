@@ -54,6 +54,8 @@ import {
   sleep,
   incrementRetryCount,
   retryLabel,
+  RETRY_POLICY,
+  RetryPolicy,
 } from "@/utils/retryUtils";
 import { horizonFetch } from "@/utils/horizonFetch";
 import { buildPaymentIdempotencyKey } from "@/utils/paymentIdempotency";
@@ -323,6 +325,187 @@ interface PaymentRequestConfig extends AxiosRequestConfig {
  * chat, contacts, liquidity, audit) while retaining a single configured Axios client.
  */
 export class ApiService {
+  private api: AxiosInstance;
+  private token: string | null = null;
+  private retryPolicy: RetryPolicy;
+
+  constructor(retryPolicy?: Partial<RetryPolicy>) {
+    this.retryPolicy = retryPolicy ? { ...RETRY_POLICY, ...retryPolicy } : { ...RETRY_POLICY };
+    this.loadTokenFromStorage();
+
+    this.api = axios.create({
+      baseURL:
+        process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:2333",
+      timeout: 30000,
+      headers: {
+        "Content-Type": "application/json",
+      },
+    });
+
+    // Attach the current token to outgoing requests.
+    this.api.interceptors.request.use(
+      (config) => {
+        const existingId = extractCorrelationId(config.headers);
+        const correlationId = existingId ?? generateCorrelationId('http');
+        setCorrelationIdHeader(config.headers, correlationId);
+        (config as AxiosRequestConfig & { correlationId?: string }).correlationId = correlationId;
+        if (this.token) {
+          config.headers.Authorization = `Bearer ${this.token}`;
+        }
+
+        return config;
+      },
+      (error) => Promise.reject(error),
+    );
+
+    // Retry eligible transient failures. Payment requests must carry an
+    // idempotency key before being retried.
+    this.api.interceptors.response.use(
+      (response) => {
+        const correlationId =
+          extractCorrelationId(response.headers) ??
+          extractCorrelationId(response.config?.headers);
+        if (correlationId) {
+          (response as typeof response & { correlationId?: string }).correlationId = correlationId;
+          setCorrelationIdHeader(response.config?.headers, correlationId);
+        }
+        return response;
+      },
+      async (error) => {
+        const correlationId = correlationIdForError(error);
+        if (correlationId) {
+          (error as { correlationId?: string }).correlationId = correlationId;
+        }
+        const originalRequest = error.config as
+          | (AxiosRequestConfig & {
+              _retryCount?: number;
+              paymentOperation?: boolean;
+            })
+          | undefined;
+
+        if (!originalRequest || !isRetryableError(error, this.retryPolicy)) {
+          return Promise.reject(error);
+        }
+
+        if (
+          originalRequest.paymentOperation &&
+          !originalRequest.headers
+        ) {
+          return Promise.reject(error);
+        }
+
+        const attempt = incrementRetryCount(originalRequest);
+        const delayMs = computeBackoffMs(attempt - 1, error, this.retryPolicy);
+        const label = retryLabel(error);
+
+        if (_store) {
+          _store.dispatch({
+            type: "ui/setRetryStatus",
+            payload: {
+              label,
+              attempt,
+              maxAttempts: this.retryPolicy.maxAttempts,
+              nextRetryAt: Date.now() + delayMs,
+            },
+          });
+        }
+
+        await sleep(delayMs);
+
+        if (_store) {
+          _store.dispatch({ type: "ui/clearRetryStatus" });
+        }
+
+        return this.api(originalRequest);
+      },
+    );
+
+    // Refresh expired authentication tokens after a 401 response.
+    this.api.interceptors.response.use(
+      (response) => response,
+      async (error) => {
+        const correlationId =
+          correlationIdForError(error) ??
+          generateCorrelationId('http');
+        (error as { correlationId?: string }).correlationId = correlationId;
+        logger.error('[ApiService] Request failed:', {
+          correlationId,
+          status: error.response?.status,
+          code: error.code,
+          method: error.config?.method,
+        });
+
+        const originalRequest = error.config as
+          | (AxiosRequestConfig & {
+              _retry?: boolean;
+              headers?: Record<string, unknown> & {
+                Authorization?: string;
+              };
+            })
+          | undefined;
+
+        if (!originalRequest) {
+          return Promise.reject(error);
+        }
+
+        // A step-up challenge is not an expired session: let the caller prompt for
+        // re-authentication instead of refreshing or logging out (#255, ADR-0006).
+        if (error.response?.data?.code === "REAUTH_REQUIRED") {
+          return Promise.reject(error);
+        }
+
+        if (
+          error.response?.status !== 401 ||
+          originalRequest._retry
+        ) {
+          if (error.response?.status === 401) {
+            this.clearToken();
+
+            if (typeof window !== "undefined") {
+              window.location.href = "/auth/login";
+            }
+          }
+
+          return Promise.reject(error);
+        }
+
+        originalRequest._retry = true;
+
+        try {
+          const { token: newToken } =
+            await tokenRefreshService.refreshToken(
+              this.api.defaults.baseURL as string,
+            );
+
+          this.setToken(newToken);
+
+          if (originalRequest.headers) {
+            originalRequest.headers.Authorization = `Bearer ${newToken}`;
+          }
+
+          if (_store) {
+            _store.dispatch({
+              type: "auth/setToken",
+              payload: newToken,
+            });
+          }
+
+          return this.api(originalRequest);
+        } catch (refreshError) {
+          this.clearToken();
+
+          if (_store) {
+            _store.dispatch({ type: "auth/clearAuth" });
+          }
+
+          if (typeof window !== "undefined") {
+            window.location.href = "/auth/login";
+          }
+
+          return Promise.reject(refreshError);
+        }
+      },
+    );
   private readonly client: ApiClient;
   private readonly auth: AuthApi;
   private readonly wallet: WalletApi;
@@ -347,6 +530,14 @@ export class ApiService {
 
   getStore(): MinimalStore | null {
     return this.client.getStore();
+  }
+
+  getRetryPolicy(): RetryPolicy {
+    return { ...this.retryPolicy };
+  }
+
+  setRetryPolicy(policy: Partial<RetryPolicy>): void {
+    this.retryPolicy = { ...this.retryPolicy, ...policy };
   }
 
   setToken(token: string): void {
