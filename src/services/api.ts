@@ -594,8 +594,8 @@ export class ApiService {
   }
 
   async reauthenticate(email: string, password: string): Promise<void> {
-    const response = await axios.post<LoginResponse>(
-      this.api.getUri({ url: "/auth/login" }),
+    const response = await this.api.post<LoginResponse>(
+      "/auth/login",
       { email, password },
       { headers: { "Content-Type": "application/json" } },
     );
@@ -681,6 +681,23 @@ export class ApiService {
   }
 
   async revokeOtherSessions(): Promise<{ currentSessionRevoked: boolean }> {
+    const response = await this.api.post<
+      ApiResponse<{ currentSessionRevoked?: boolean }> | { currentSessionRevoked?: boolean }
+    >(
+      "/auth/sessions/revoke-others",
+      {},
+      {
+        withCredentials: true,
+      },
+    );
+    const payload = response.data;
+    const currentSessionRevoked =
+      'data' in payload && payload.data
+        ? payload.data.currentSessionRevoked
+        : 'currentSessionRevoked' in payload
+          ? payload.currentSessionRevoked
+          : false;
+    return { currentSessionRevoked: currentSessionRevoked === true };
     return this.auth.revokeOtherSessions();
   }
 

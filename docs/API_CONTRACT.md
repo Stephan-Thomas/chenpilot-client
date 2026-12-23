@@ -13,6 +13,7 @@ Environment variables beginning with `NEXT_PUBLIC_` are browser-visible configur
 - `ApiService` uses `NEXT_PUBLIC_API_BASE_URL`, defaulting to `http://localhost:2333`.
 - `AgentService` uses `NEXT_PUBLIC_AGENT_API_URL`, also defaulting to `http://localhost:2333`. These clients are separate even when configured to the same host.
 - Public API, agent, and socket origins are parsed at startup. Production requires HTTPS; credentials, fragments, malformed URLs, and non-HTTP(S) schemes are rejected. HTTP is permitted only in development/test for local backend origins.
+- `ApiService` uses a single configured Axios instance (`this.api`) for application requests (including authentication, credential verification, session revocation, and refresh calls). It attaches `Authorization: Bearer <access-token>` when a token is present, and includes diagnostic `X-Correlation-ID` headers, timeouts, and response interceptors. Its explicit refresh call and the 401 interceptor send `POST /auth/refresh` with cookies (`withCredentials: true`).
 - `ApiService` attaches `Authorization: Bearer <access-token>` when a token is present. Its explicit refresh call and the 401 interceptor send `POST /auth/refresh` with cookies (`withCredentials: true`).
 
 ### Modular Domain Architecture and Single Configured Client (#322)
