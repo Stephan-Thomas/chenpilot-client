@@ -282,7 +282,7 @@ export const requestAccountFunding = async (
       }
     }
 
-    const statusCode = axios.isAxiosError(backendError)
+    const statusCode = isAxiosLike(backendError)
       ? backendError.response?.status
       : undefined;
 
@@ -969,12 +969,7 @@ export class ApiService {
         response.data,
       );
     } catch (error: unknown) {
-      // Try the alternative route used by older backend implementations
-      // only when the primary route is not found.
-      if (
-        !axios.isAxiosError(error) ||
-        error.response?.status !== 404
-      ) {
+      if (!isAxiosLike(error) || error.response?.status !== 404) {
         throw error;
       }
 
@@ -1048,7 +1043,7 @@ export class ApiService {
       );
     } catch (error: unknown) {
       if (
-        axios.isAxiosError(error) &&
+        isAxiosLike(error) &&
         error.response?.status === 404
       ) {
         return {
@@ -1079,7 +1074,7 @@ export class ApiService {
       );
     } catch (error: unknown) {
       if (
-        axios.isAxiosError(error) &&
+        isAxiosLike(error) &&
         error.response?.status === 404
       ) {
         return {
@@ -1111,7 +1106,7 @@ export class ApiService {
       );
     } catch (error: unknown) {
       if (
-        axios.isAxiosError(error) &&
+        isAxiosLike(error) &&
         error.response?.status === 404
       ) {
         return {
@@ -1141,7 +1136,7 @@ export class ApiService {
       );
     } catch (error: unknown) {
       if (
-        axios.isAxiosError(error) &&
+        isAxiosLike(error) &&
         error.response?.status === 404
       ) {
         return {
@@ -1154,6 +1149,30 @@ export class ApiService {
 
       throw error;
     }
+  }
+
+  /**
+   * Submit a payment to the backend. The backend is expected to create and
+   * broadcast the Stellar transaction and return the confirmed result.
+   *
+   * The client must NOT treat a successful response here as the only
+   * authorisation gate — the backend enforces its own authorisation and
+   * balance checks independently.
+   *
+   * @param data - Validated and sanitized `SendPaymentRequest` payload.
+   * @returns Promise resolving to `ApiResponse` containing the transaction hash
+   *          and the ledger-confirmed status of the payment.
+   * @throws {AxiosError} Throws for network or server errors.
+   *
+   * @see docs/API_CONTRACT.md — "Payment Endpoint" section.
+   */
+  async sendPayment(
+    data: SendPaymentRequest,
+  ): Promise<ApiResponse<{ transactionHash: string; status: 'success' | 'failed' }>> {
+    const response = await this.api.post<
+      ApiResponse<{ transactionHash: string; status: 'success' | 'failed' }>
+    >('/payments/send', data);
+    return response.data;
   }
 
   // Agent query

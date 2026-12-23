@@ -11,10 +11,16 @@ import SendPaymentForm from '@/components/payment/SendPaymentForm';
 import BatchPaymentForm from '@/components/payment/BatchPaymentForm';
 import { PaymentStatusResult, PaymentSubmissionResult, SendPaymentRequest } from '@/types';
 import apiService from '@/services/api';
+import { normalizeApiError } from '@/services/apiErrors';
 import { StellarNetworkBadge } from '@/components/wallet/StellarNetworkBadge';
 import { ArrowLeft, Shield } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { buildLoginUrl, getCurrentPath } from '@/utils/authRedirect';
+
+interface NativeBalanceBreakdown {
+  total: string;
+  reserve: string;
+}
 
 export default function SendPaymentPage() {
   const [multipleRecipients, setMultipleRecipients] = React.useState(false);
@@ -99,6 +105,18 @@ const initialContactId = searchParams.get('contactId') ?? undefined;
         {/* Content */}
         <div className="flex-1 overflow-y-auto">
           <div className="max-w-4xl mx-auto px-4 py-8">
+            <SendPaymentForm
+              onSubmit={handleSendPayment}
+              onCheckStatus={handleCheckPaymentStatus}
+              contacts={contacts}
+              initialContactId={initialContactId}
+              isLoading={contactsLoading}
+              isOnline={isOnline}
+              initialContactId={initialContactId}
+              // Pass the sender's address so the form can warn about
+              // accidental self-transfers.  This is a UX guard only.
+              senderAddress={user?.address}
+            />
             <div className="mb-6 flex gap-2" role="group" aria-label="Payment workflow">
 <Button
   type="button"
