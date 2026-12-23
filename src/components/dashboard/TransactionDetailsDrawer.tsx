@@ -1,13 +1,235 @@
 "use client";
 
-import { useEffect, useRef, type RefObject } from "react";
-import { ExternalLink, X } from "lucide-react";
+import { useEffect, useRef, useState, type RefObject } from "react";
+import { ExternalLink, Share2, X } from "lucide-react";
 import toast from "react-hot-toast";
-import type { StellarTransaction } from "@/types";
+import type { StellarTransaction, StellarOperation } from "@/types";
+import {
+  deleteTransactionAnnotation,
+  readTransactionAnnotation,
+  saveTransactionAnnotation,
+} from "@/utils/transactionAnnotations";
 import { getStellarNetwork } from "@/config/stellarNetwork";
 import { formatTransactionFee } from "@/utils/format";
 import { Button } from "@/components/ui/Button";
 import { LtrText } from "@/components/ui/LtrText";
+import {
+  buildTransactionReceipt,
+  DEFAULT_RECEIPT_FIELDS,
+  RECEIPT_FIELD_OPTIONS,
+  type TransactionReceiptField,
+} from "@/utils/transactionReceipt";
+
+export function formatOperationType(type: string): { label: string; isSupported: boolean } {
+  const normalized = type.replace(/_/g, " ").trim();
+  const supportedTypes = new Set([
+    "create account",
+    "payment",
+    "path payment strict receive",
+    "path payment strict send",
+    "manage buy offer",
+    "manage sell offer",
+    "create passive sell offer",
+    "set options",
+    "change trust",
+    "allow trust",
+    "account merge",
+    "inflation",
+    "manage data",
+    "bump sequence",
+    "manage buy offer",
+    "path payment",
+    "create claimable balance",
+    "claim claimable balance",
+    "begin sponsoring future reserves",
+    "end sponsoring future reserves",
+    "revoke sponsorship",
+    "clawback",
+    "clawback claimable balance",
+    "set trustline flags",
+    "liquidity pool deposit",
+    "liquidity pool withdraw"
+  ]);
+
+  const isSupported = supportedTypes.has(normalized.toLowerCase());
+  const label = type.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  return {
+    label: isSupported ? label : `${label} (Unknown Type)`,
+    isSupported,
+  };
+}
+
+export function renderOperationDetails(operation: StellarOperation) {
+  const type = operation.type?.toLowerCase() || "";
+
+  return (
+    <div className="mt-2 space-y-1.5 text-xs text-gray-300">
+      {operation.source_account && (
+        <p className="break-all">
+          <span className="text-gray-400">Source:</span>{" "}
+          <LtrText className="font-mono">{operation.source_account}</LtrText>
+        </p>
+      )}
+
+      {(type === "payment" || type === "path_payment_strict_receive" || type === "path_payment_strict_send") && (
+        <>
+          {operation.from && (
+            <p className="break-all">
+              <span className="text-gray-400">From:</span>{" "}
+              <LtrText className="font-mono">{operation.from}</LtrText>
+            </p>
+          )}
+          {operation.to && (
+            <p className="break-all">
+              <span className="text-gray-400">To:</span>{" "}
+              <LtrText className="font-mono">{operation.to}</LtrText>
+            </p>
+          )}
+          {operation.amount && (
+            <p>
+              <span className="text-gray-400">Amount:</span>{" "}
+              <LtrText>
+                {operation.amount}
+                {operation.asset ? ` ${operation.asset}` : " XLM"}
+              </LtrText>
+            </p>
+          )}
+        </>
+      )}
+
+      {type === "create_account" && (
+        <>
+          {operation.funder && (
+            <p className="break-all">
+              <span className="text-gray-400">Funder:</span>{" "}
+              <LtrText className="font-mono">{operation.funder}</LtrText>
+            </p>
+          )}
+          {operation.account && (
+            <p className="break-all">
+              <span className="text-gray-400">Account:</span>{" "}
+              <LtrText className="font-mono">{operation.account}</LtrText>
+            </p>
+          )}
+          {operation.starting_balance && (
+            <p>
+              <span className="text-gray-400">Starting Balance:</span>{" "}
+              <LtrText>{operation.starting_balance} XLM</LtrText>
+            </p>
+          )}
+        </>
+      )}
+
+      {type === "change_trust" && (
+        <>
+          {operation.line && <p><span className="text-gray-400">Asset/Line:</span> <LtrText>{String(operation.line)}</LtrText></p>}
+          {operation.asset && <p><span className="text-gray-400">Asset:</span> <LtrText>{operation.asset}</LtrText></p>}
+          {operation.limit && <p><span className="text-gray-400">Limit:</span> <LtrText>{operation.limit}</LtrText></p>}
+          {operation.trustor && (
+            <p className="break-all">
+              <span className="text-gray-400">Trustor:</span> <LtrText className="font-mono">{String(operation.trustor)}</LtrText>
+            </p>
+          )}
+        </>
+      )}
+
+      {(type === "manage_buy_offer" || type === "manage_sell_offer" || type === "create_passive_sell_offer") && (
+        <>
+          {operation.selling_asset && (
+            <p><span className="text-gray-400">Selling:</span> <LtrText>{operation.selling_asset}</LtrText></p>
+          )}
+          {operation.buying_asset && (
+            <p><span className="text-gray-400">Buying:</span> <LtrText>{operation.buying_asset}</LtrText></p>
+          )}
+          {operation.amount && (
+            <p><span className="text-gray-400">Amount:</span> <LtrText>{operation.amount}</LtrText></p>
+          )}
+          {operation.price && (
+            <p><span className="text-gray-400">Price:</span> <LtrText>{operation.price}</LtrText></p>
+          )}
+          {operation.offer_id !== undefined && (
+            <p><span className="text-gray-400">Offer ID:</span> <LtrText>{String(operation.offer_id)}</LtrText></p>
+          )}
+        </>
+      )}
+
+      {type === "account_merge" && (
+        <>
+          {operation.into && (
+            <p className="break-all">
+              <span className="text-gray-400">Merge Into:</span> <LtrText className="font-mono">{operation.into}</LtrText>
+            </p>
+          )}
+        </>
+      )}
+
+      {type === "set_options" && (
+        <>
+          {operation.home_domain && (
+            <p><span className="text-gray-400">Home Domain:</span> <LtrText>{operation.home_domain}</LtrText></p>
+          )}
+          {operation.inflation_destination && (
+            <p className="break-all"><span className="text-gray-400">Inflation Dest:</span> <LtrText className="font-mono">{String(operation.inflation_destination)}</LtrText></p>
+          )}
+          {operation.master_weight !== undefined && (
+            <p><span className="text-gray-400">Master Weight:</span> <LtrText>{String(operation.master_weight)}</LtrText></p>
+          )}
+          {operation.low_threshold !== undefined && (
+            <p><span className="text-gray-400">Low Threshold:</span> <LtrText>{String(operation.low_threshold)}</LtrText></p>
+          )}
+          {operation.med_threshold !== undefined && (
+            <p><span className="text-gray-400">Med Threshold:</span> <LtrText>{String(operation.med_threshold)}</LtrText></p>
+          )}
+          {operation.high_threshold !== undefined && (
+            <p><span className="text-gray-400">High Threshold:</span> <LtrText>{String(operation.high_threshold)}</LtrText></p>
+          )}
+        </>
+      )}
+
+      {type === "manage_data" && (
+        <>
+          {operation.name && (
+            <p><span className="text-gray-400">Data Name:</span> <LtrText>{operation.name}</LtrText></p>
+          )}
+          {operation.value !== undefined && (
+            <p><span className="text-gray-400">Data Value:</span> <LtrText>{String(operation.value)}</LtrText></p>
+          )}
+        </>
+      )}
+
+      {type === "bump_sequence" && (
+        <>
+          {operation.bump_to && (
+            <p><span className="text-gray-400">Bump To:</span> <LtrText>{operation.bump_to}</LtrText></p>
+          )}
+        </>
+      )}
+
+      {type === "claim_claimable_balance" && (
+        <>
+          {operation.balance_id && (
+            <p className="break-all"><span className="text-gray-400">Balance ID:</span> <LtrText className="font-mono">{operation.balance_id}</LtrText></p>
+          )}
+        </>
+      )}
+
+      {/* Generic fallback for properties if not explicitly formatted above */}
+      {operation.amount && !["payment", "path_payment_strict_receive", "path_payment_strict_send", "manage_buy_offer", "manage_sell_offer", "create_passive_sell_offer"].includes(type) && (
+        <p>
+          <span className="text-gray-400">Amount:</span>{" "}
+          <LtrText>
+            {operation.amount}
+            {operation.asset ? ` ${operation.asset}` : ""}
+          </LtrText>
+        </p>
+      )}
+
+      {!operation.from && !operation.to && operation.source_account === undefined && Object.keys(operation).length <= 3 && (
+        <p className="text-gray-400 text-xs">No additional parameters.</p>
+      )}
+    </div>
+  );
+}
 
 export function getTransactionExplorerUrl(
   hash: string,
@@ -29,10 +251,21 @@ export default function TransactionDetailsDrawer({
   returnFocusRef,
 }: TransactionDetailsDrawerProps) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const [showReceiptOptions, setShowReceiptOptions] = useState(false);
+  const [privateCategory, setPrivateCategory] = useState("");
+  const [privateNote, setPrivateNote] = useState("");
+  const [privateUpdatedAt, setPrivateUpdatedAt] = useState<string | null>(null);
+  const [selectedReceiptFields, setSelectedReceiptFields] = useState<TransactionReceiptField[]>(
+    DEFAULT_RECEIPT_FIELDS,
+  );
 
   useEffect(() => {
     closeButtonRef.current?.focus();
-  }, []);
+    const annotation = readTransactionAnnotation(transaction.hash);
+    setPrivateCategory(annotation?.category ?? "");
+    setPrivateNote(annotation?.note ?? "");
+    setPrivateUpdatedAt(annotation?.updatedAt ?? null);
+  }, [transaction.hash]);
 
   const close = () => {
     onClose();
@@ -46,6 +279,41 @@ export default function TransactionDetailsDrawer({
     } catch {
       toast.error("Could not copy transaction hash");
     }
+  };
+
+  const receiptText = buildTransactionReceipt(transaction, selectedReceiptFields);
+
+  const copyReceipt = async () => {
+    try {
+      await navigator.clipboard.writeText(receiptText);
+      toast.success("Receipt copied. Review it before sharing.");
+    } catch {
+      toast.error("Could not copy the receipt");
+    }
+  };
+
+  const shareReceipt = async () => {
+    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+      try {
+        await navigator.share({
+          title: "ChenPilot transaction receipt",
+          text: receiptText,
+        });
+        toast.success("Receipt shared");
+        return;
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") return;
+      }
+    }
+
+    await copyReceipt();
+  };
+
+  const toggleReceiptField = (field: TransactionReceiptField, checked: boolean) => {
+    setSelectedReceiptFields((current) => {
+      if (!checked) return current.filter((value) => value !== field);
+      return current.includes(field) ? current : [...current, field];
+    });
   };
 
   return (
@@ -106,47 +374,90 @@ export default function TransactionDetailsDrawer({
           </div>
         </dl>
 
+        <section className="mt-8 rounded-lg border border-gray-800 p-4" aria-labelledby="private-transaction-details-title">
+          <h3 id="private-transaction-details-title" className="text-sm font-semibold">Private transaction details</h3>
+          <p className="mt-1 text-xs text-gray-400">Stored only in this browser and never added to the ledger record.</p>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <label className="text-xs text-gray-300">
+              Category
+              <input
+                aria-label="Private transaction category"
+                value={privateCategory}
+                maxLength={32}
+                onChange={(event) => setPrivateCategory(event.target.value)}
+                placeholder="e.g. Travel"
+                className="mt-1 w-full rounded border border-gray-700 bg-gray-900 px-3 py-2 text-sm text-white"
+              />
+            </label>
+            <label className="text-xs text-gray-300 sm:col-span-2">
+              Private note
+              <textarea
+                aria-label="Private transaction note"
+                value={privateNote}
+                maxLength={500}
+                rows={3}
+                onChange={(event) => setPrivateNote(event.target.value)}
+                placeholder="Optional note visible only to you"
+                className="mt-1 w-full rounded border border-gray-700 bg-gray-900 px-3 py-2 text-sm text-white"
+              />
+            </label>
+          </div>
+          {privateUpdatedAt && (
+            <p className="mt-2 text-xs text-gray-500">Saved privately {new Date(privateUpdatedAt).toLocaleString()}</p>
+          )}
+          <div className="mt-3 flex gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                const saved = saveTransactionAnnotation(transaction.hash, privateCategory, privateNote);
+                setPrivateUpdatedAt(saved?.updatedAt ?? null);
+                toast.success(saved ? "Private details saved" : "Private details cleared");
+              }}
+            >
+              Save private details
+            </Button>
+            {(privateCategory || privateNote) && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  deleteTransactionAnnotation(transaction.hash);
+                  setPrivateCategory("");
+                  setPrivateNote("");
+                  setPrivateUpdatedAt(null);
+                  toast.success("Private details deleted");
+                }}
+              >
+                Delete
+              </Button>
+            )}
+          </div>
+        </section>
+
         <h3 className="mt-8 text-sm font-semibold">Operations</h3>
         {transaction.operations.length ? (
           <ol className="mt-3 space-y-3">
-            {transaction.operations.map((operation, index) => (
-              <li key={operation.id} className="rounded-lg border border-gray-800 p-3">
+            {transaction.operations.map((operation, index) => {
+              const opMeta = formatOperationType(operation.type);
+              return (
+                <li key={operation.id || index} className="rounded-lg border border-gray-800 p-3">
+                  <div className="flex items-center justify-between">
                 <p className="font-medium">
-                  {index + 1}. {operation.type.replace(/_/g, " ").replace(/\b\w/g, (character) => character.toUpperCase())}
-                </p>
-                <p className="mt-1 text-sm text-gray-300">
-                  {operation.amount ? (
-                    <LtrText>
-                      {operation.amount}
-                      {operation.asset ? ` ${operation.asset}` : ""}
-                    </LtrText>
-                  ) : (
-                    "Amount unavailable"
-                  )}
-                </p>
-                {(operation.from || operation.to || operation.source_account) && (
-                  <p className="mt-1 break-all text-xs text-gray-400">
-                    {operation.from && (
-                      <>
-                        From: <LtrText className="font-mono">{operation.from}</LtrText>
-                      </>
-                    )}
-                    {operation.from && operation.to ? " · " : ""}
-                    {operation.to && (
-                      <>
-                        To: <LtrText className="font-mono">{operation.to}</LtrText>
-                      </>
-                    )}
-                    {!operation.from && !operation.to && operation.source_account && (
-                      <>
-                        Counterparty:{" "}
-                        <LtrText className="font-mono">{operation.source_account}</LtrText>
-                      </>
-                    )}
+                      {index + 1}. {opMeta.label}
                   </p>
+                    {!opMeta.isSupported && (
+                      <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                        Unknown Type
+                      </span>
                 )}
+                  </div>
+                  {renderOperationDetails(operation)}
               </li>
-            ))}
+              );
+            })}
           </ol>
         ) : (
           <p className="mt-3 text-sm text-gray-400">No operation details are available.</p>
@@ -155,6 +466,16 @@ export default function TransactionDetailsDrawer({
         <div className="mt-8 flex flex-wrap gap-3">
           <Button type="button" variant="secondary" onClick={copyHash}>
             Copy hash
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            onClick={() => setShowReceiptOptions((open) => !open)}
+            aria-expanded={showReceiptOptions}
+            aria-controls="transaction-receipt-options"
+          >
+            <Share2 aria-hidden="true" className="mr-2 h-4 w-4" />
+            {showReceiptOptions ? "Hide receipt options" : "Create shareable receipt"}
           </Button>
           <a
             href={getTransactionExplorerUrl(transaction.hash)}
@@ -166,6 +487,56 @@ export default function TransactionDetailsDrawer({
             <ExternalLink aria-hidden="true" className="h-4 w-4" />
           </a>
         </div>
+
+        {showReceiptOptions && (
+          <section
+            id="transaction-receipt-options"
+            aria-label="Shareable transaction receipt"
+            className="mt-6 rounded-xl border border-gray-700 bg-gray-900/60 p-4"
+          >
+            <h3 className="text-sm font-semibold">Create a shareable receipt</h3>
+            <p className="mt-1 text-xs text-gray-400">
+              Choose exactly which transaction details to include. Optional sensitive details are off by default.
+            </p>
+
+            <fieldset className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <legend className="mb-2 text-xs font-semibold text-gray-300">Details to include</legend>
+              {RECEIPT_FIELD_OPTIONS.map((field) => (
+                <label key={field.id} className="flex min-w-0 items-center gap-2 text-xs text-gray-200">
+                  <input
+                    type="checkbox"
+                    checked={selectedReceiptFields.includes(field.id)}
+                    onChange={(event) => toggleReceiptField(field.id, event.target.checked)}
+                    className="h-4 w-4 rounded border-gray-600 bg-gray-800 text-blue-500 focus:ring-blue-500"
+                  />
+                  <span>{field.label}</span>
+                  {field.privacySensitive && (
+                    <span className="text-[10px] text-amber-300">Optional</span>
+                  )}
+                </label>
+              ))}
+            </fieldset>
+
+            <div className="mt-4">
+              <h4 className="text-xs font-semibold text-gray-300">Receipt preview</h4>
+              <pre aria-label="Receipt preview" className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-gray-950 p-3 text-xs text-gray-200">
+                {receiptText}
+              </pre>
+            </div>
+
+            <p className="mt-3 text-[11px] text-gray-400">
+              The receipt is generated on this device. Signing secrets, private keys, signatures and raw signing payloads are never included.
+            </p>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <Button type="button" variant="secondary" onClick={copyReceipt} disabled={selectedReceiptFields.length === 0}>
+                Copy receipt
+              </Button>
+              <Button type="button" onClick={shareReceipt} disabled={selectedReceiptFields.length === 0}>
+                Share receipt
+              </Button>
+            </div>
+          </section>
+        )}
       </section>
     </div>
   );

@@ -11,6 +11,7 @@ describe('TransactionFilters Component', () => {
     status: 'all',
     startDate: '',
     endDate: '',
+    accountAddress: 'all',
   };
 
   const mockOnFilterChange = vi.fn();
@@ -25,10 +26,23 @@ describe('TransactionFilters Component', () => {
       />
     );
 
-    expect(screen.getByDisplayValue('all types')).toBeInTheDocument();
-    expect(screen.getByDisplayValue('all assets')).toBeInTheDocument();
-    expect(screen.getByDisplayValue('all directions')).toBeInTheDocument();
-    expect(screen.getByDisplayValue('all statuses')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('All types')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('All assets')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('All directions')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('All statuses')).toBeInTheDocument();
+  });
+
+  it('offers the active wallet account without mixing it with unknown accounts', () => {
+    render(
+      <TransactionFilters
+        filters={{ ...mockFilters, accountAddress: 'GACTIVE' }}
+        activeAccountAddress="GACTIVE"
+        onFilterChange={mockOnFilterChange}
+        onClearFilters={mockOnClearFilters}
+      />,
+    );
+
+    expect(screen.getByRole('combobox', { name: 'Wallet account' })).toHaveValue('GACTIVE');
   });
 
   it('renders status filter dropdown with correct options', () => {
@@ -40,9 +54,8 @@ describe('TransactionFilters Component', () => {
       />
     );
 
-    const statusSelects = screen.getAllByDisplayValue(/all statuses|Success|Pending|Failed/);
-    const statusSelect = statusSelects.find(el => el.getAttribute('value') === 'all');
-    
+    const statusSelect = screen.getByDisplayValue('All statuses');
+
     expect(statusSelect).toBeInTheDocument();
     
     const options = statusSelect?.querySelectorAll('option');
@@ -58,7 +71,7 @@ describe('TransactionFilters Component', () => {
       />
     );
 
-    const statusSelects = screen.getAllByDisplayValue('all statuses');
+    const statusSelects = screen.getAllByDisplayValue('All statuses');
     const statusSelect = statusSelects[0] as HTMLSelectElement;
     
     fireEvent.change(statusSelect, { target: { value: 'pending' } });
@@ -75,7 +88,7 @@ describe('TransactionFilters Component', () => {
       />
     );
 
-    const statusSelects = screen.getAllByDisplayValue('all statuses');
+    const statusSelects = screen.getAllByDisplayValue('All statuses');
     const statusSelect = statusSelects[0] as HTMLSelectElement;
     
     const options = Array.from(statusSelect.options).map(o => o.value);
@@ -93,6 +106,7 @@ describe('TransactionFilters Component', () => {
       status: 'pending',
       startDate: '2024-01-01',
       endDate: '2024-01-31',
+      accountAddress: 'all',
     };
 
     render(
@@ -127,6 +141,7 @@ describe('TransactionFilters Component', () => {
       status: 'failed',
       startDate: '',
       endDate: '',
+      accountAddress: 'all',
     };
 
     render(
@@ -155,7 +170,7 @@ describe('TransactionFilters Component', () => {
         />
       );
 
-      const statusSelects = screen.getAllByDisplayValue('all statuses');
+      const statusSelects = screen.getAllByDisplayValue('All statuses');
       const statusSelect = statusSelects[0] as HTMLSelectElement;
       
       fireEvent.change(statusSelect, { target: { value: status } });

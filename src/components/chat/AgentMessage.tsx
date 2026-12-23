@@ -1,19 +1,20 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { logger } from "../../utils/logger";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import type { Components } from "react-markdown";
 import { ChatMessage } from "@/types";
-import { Copy, Check, RefreshCw, ThumbsDown, ThumbsUp } from "lucide-react";
-import { CodeBlock } from "./CodeBlock";
+
 import ExecutionTrace from "./ExecutionTrace";
+import { AgentMarkdown } from "./AgentMarkdown";
 import { useAppDispatch } from "@/store";
 import { setMessageFeedback } from "@/store/slices/chatSlice";
 import { submitFeedback } from "@/services/feedbackService";
 import type { MessageFeedback } from "@/types";
 import { MessageTranslation } from "./MessageTranslation";
+import { SourceReferences } from "./SourceReferences";
+import { ContinueResponseNotice } from "./ContinueResponseNotice";
+import { ResponseVersionSwitcher } from "./ResponseVersionSwitcher";
+import { getActiveVersionIndex, getResponseVersions } from "@/utils/responseVersions";
 
 type DataRecord = Record<string, unknown>;
 
@@ -40,74 +41,27 @@ function nestedRecord(record: DataRecord, key: string): DataRecord {
   return isDataRecord(value) ? value : {};
 }
 
-const markdownComponents: Components = {
-  p: ({ children, ...props }) => (
-    <p className="mb-3 last:mb-0" {...props}>
-      {children}
-    </p>
-  ),
-  strong: ({ children, ...props }) => (
-    <strong className="font-semibold text-white" {...props}>
-      {children}
-    </strong>
-  ),
-  em: ({ children, ...props }) => (
-    <em className="italic text-gray-300" {...props}>
-      {children}
-    </em>
-  ),
-  code: ({ className, children, ...props }) => {
-    const inline = !className?.includes('language-');
-    return (
-      <CodeBlock className={className} inline={inline} {...props}>
-        {String(children).replace(/\n$/, '')}
-      </CodeBlock>
-    );
-  },
-  pre: ({ children }) => <>{children}</>,
-  ul: ({ children, ...props }) => (
-    <ul className="mb-3 list-disc list-inside space-y-1" {...props}>
-      {children}
-    </ul>
-  ),
-  ol: ({ children, ...props }) => (
-    <ol className="mb-3 list-decimal list-inside space-y-1" {...props}>
-      {children}
-    </ol>
-  ),
-  li: ({ children, ...props }) => (
-    <li className="text-gray-200" {...props}>
-      {children}
-    </li>
-  ),
-  h1: ({ children, ...props }) => (
-    <h1 className="mb-4 text-2xl font-bold text-white" {...props}>
-      {children}
-    </h1>
-  ),
-  h2: ({ children, ...props }) => (
-    <h2 className="mb-3 text-xl font-bold text-white" {...props}>
-      {children}
-    </h2>
-  ),
-  h3: ({ children, ...props }) => (
-    <h3 className="mb-2 text-lg font-semibold text-white" {...props}>
-      {children}
-    </h3>
-  ),
-  blockquote: ({ children, ...props }) => (
-    <blockquote className="my-4 border-l-4 border-purple-500 pl-4 italic text-gray-300" {...props}>
-      {children}
-    </blockquote>
-  ),
-};
-
 interface AgentMessageProps {
   message: ChatMessage;
   onCopy?: (text: string) => void;
   onReply?: (messageId: string) => void;
   onRegenerate?: () => void;
   canRegenerate?: boolean;
+  /** Whether this response is selected for side-by-side comparison (#675). */
+  selectedForComparison?: boolean;
+  /** Toggle selection for comparison; the Compare action is hidden when omitted (#675). */
+  onToggleCompare?: (messageId: string) => void;
+  /** Continue a truncated reply (#677); the action is hidden when omitted. */
+  onContinue?: (messageId: string) => void;
+  /** This reply is being continued right now (#677). */
+  isContinuing?: boolean;
+  /** Disable continue / version switching while another request runs. */
+  isBusy?: boolean;
+  /** Show another regenerated version of this reply (#678); the switcher is hidden when omitted. */
+  onSelectVersion?: (messageId: string, index: number) => void;
+  isBookmarked?: boolean;
+  onToggleBookmark?: (message: ChatMessage) => void;
+  onBranch?: (messageId: string) => void;
 }
 
 export default function AgentMessage({
@@ -116,11 +70,47 @@ export default function AgentMessage({
   onReply,
   onRegenerate,
   canRegenerate = false,
+  selectedForComparison = false,
+  onToggleCompare,
+  onContinue,
+  isContinuing = false,
+  isBusy = false,
+  onSelectVersion,
+  isBookmarked = false,
+  onToggleBookmark,
+  onBranch,
 }: AgentMessageProps) {
+  const versionCount = getResponseVersions(message).length;
+  const activeVersion = getActiveVersionIndex(message);
   const [copied, setCopied] = useState(false);
+  const [selectedText, setSelectedText] = useState("");
+  const [selectionCopied, setSelectionCopied] = useState(false);
+  const responseContentRef = useRef<HTMLDivElement>(null);
   const [showFeedbackComment, setShowFeedbackComment] = useState(false);
   const [feedbackComment, setFeedbackComment] = useState("");
   const dispatch = useAppDispatch();
+
+  useEffect(() => {
+    const updateSelection = () => {
+      const selection = window.getSelection();
+      const content = responseContentRef.current;
+      if (
+        !selection ||
+        selection.isCollapsed ||
+        !content?.contains(selection.anchorNode) ||
+        !content.contains(selection.focusNode)
+      ) {
+        setSelectedText("");
+        setSelectionCopied(false);
+        return;
+      }
+      setSelectedText(selection.toString());
+      setSelectionCopied(false);
+    };
+
+    document.addEventListener("selectionchange", updateSelection);
+    return () => document.removeEventListener("selectionchange", updateSelection);
+  }, []);
 
   const updateFeedback = (feedback: MessageFeedback | null) => {
     dispatch(setMessageFeedback({ messageId: message.id, feedback }));
@@ -399,45 +389,31 @@ export default function AgentMessage({
     }
   };
 
-  // Track a running offset so each text node in the markdown gets the right
-  // global match index. Re-created on each component render, stable within
-  // the single ReactMarkdown render pass.
-  const offsetTracker = useMemo(
-    () => ({ current: searchMatchOffset }),
-    [searchMatchOffset]
-  );
+  const handleCopySelection = async () => {
+    const selection = window.getSelection();
+    const content = responseContentRef.current;
+    if (
+      !selection ||
+      selection.isCollapsed ||
+      !content?.contains(selection.anchorNode) ||
+      !content.contains(selection.focusNode)
+    ) return;
 
-  /**
-   * Wrap a child string (text node inside a ReactMarkdown component) with
-   * HighlightedText, advancing the running offset by the number of matches.
-   */
-  const wrapChildren = (children: React.ReactNode): React.ReactNode => {
-    if (!searchQuery) return children;
-    if (typeof children === 'string') {
-      const matchCount = findMatches(children, searchQuery).length;
-      const offset = offsetTracker.current;
-      offsetTracker.current += matchCount;
-      return (
-        <HighlightedText
-          text={children}
-          query={searchQuery}
-          activeIndex={searchActiveIndex}
-          matchOffset={offset}
-        />
-      );
+    const text = selection.toString();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setSelectionCopied(true);
+      onCopy?.(text);
+      setTimeout(() => setSelectionCopied(false), 2000);
+    } catch (error) {
+      console.error("Failed to copy selected text:", error);
     }
-    return children;
   };
 
   return (
     <div className="text-white text-start group relative">
-      <div className="prose prose-invert prose-lg max-w-none leading-relaxed pe-8">
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          components={markdownComponents}
-        >
-          {renderContent()}
-        </ReactMarkdown>
+      <div ref={responseContentRef} className="prose prose-invert prose-lg max-w-none leading-relaxed pe-8">
         <AgentMarkdown>{renderContent()}</AgentMarkdown>
       </div>
 
@@ -449,19 +425,78 @@ export default function AgentMessage({
         <ExecutionTrace trace={message.metadata.executionTrace} />
       )}
 
+      {/* Backend-provided citations (#674) */}
+      <SourceReferences sources={message.metadata?.sources} />
+
       {message.metadata?.status === "cancelled" && (
         <p className="mt-2 text-xs text-amber-400">cancelled</p>
+      )}
+
+      {/* Backend-reported truncation (#677) */}
+      {onContinue && message.metadata?.truncated && (
+        <ContinueResponseNotice
+          onContinue={() => onContinue(message.id)}
+          isContinuing={isContinuing}
+          disabled={isBusy}
+        />
       )}
 
       <div className="mt-2 flex items-center space-x-3">
         <button
           type="button"
           onClick={handleCopy}
+          aria-label={copied ? "Response copied" : "Copy response"}
+          title={copied ? "Response copied" : "Copy response"}
           className="flex items-center space-x-1 text-xs text-gray-400 hover:text-white"
         >
-          {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+          {copied ? (
+            <Check aria-hidden="true" className="h-3.5 w-3.5" />
+          ) : (
+            <Copy aria-hidden="true" className="h-3.5 w-3.5" />
+          )}
           <span>{copied ? "Copied" : "Copy"}</span>
         </button>
+        <button
+          type="button"
+          onClick={handleCopySelection}
+          onMouseDown={(event) => event.preventDefault()}
+          disabled={!selectedText}
+          aria-label={selectionCopied ? "Selected text copied" : "Copy selected text"}
+          title="Copy selected text"
+          className="flex items-center space-x-1 text-xs text-gray-400 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {selectionCopied ? (
+            <Check aria-hidden="true" className="h-3.5 w-3.5" />
+          ) : (
+            <Copy aria-hidden="true" className="h-3.5 w-3.5" />
+          )}
+          <span>{selectionCopied ? "Selection copied" : "Copy selection"}</span>
+        </button>
+        {onToggleBookmark && (
+          <button
+            type="button"
+            aria-pressed={isBookmarked}
+            aria-label={isBookmarked ? "Remove saved message" : "Save message"}
+            title={isBookmarked ? "Remove saved message" : "Save message"}
+            onClick={() => onToggleBookmark(message)}
+            className={`flex items-center space-x-1 text-xs hover:text-white ${isBookmarked ? "text-amber-300" : "text-gray-400"}`}
+          >
+            <Bookmark aria-hidden="true" className={`h-3.5 w-3.5 ${isBookmarked ? "fill-current" : ""}`} />
+            <span>{isBookmarked ? "Saved" : "Save"}</span>
+          </button>
+        )}
+        {onBranch && (
+          <button
+            type="button"
+            onClick={() => onBranch(message.id)}
+            aria-label="Branch from this message"
+            title="Branch from this message"
+            className="flex items-center space-x-1 text-xs text-gray-400 hover:text-white"
+          >
+            <GitBranch aria-hidden="true" className="h-3.5 w-3.5" />
+            <span>Branch</span>
+          </button>
+        )}
         <button
           type="button"
           aria-label="Helpful"
@@ -471,7 +506,7 @@ export default function AgentMessage({
             message.metadata?.feedback?.rating === "up" ? "text-green-400" : "text-gray-400"
           }`}
         >
-          <ThumbsUp className="h-3.5 w-3.5" />
+          <ThumbsUp aria-hidden="true" className="h-3.5 w-3.5" />
           <span>Helpful</span>
         </button>
         <button
@@ -483,18 +518,42 @@ export default function AgentMessage({
             message.metadata?.feedback?.rating === "down" ? "text-red-400" : "text-gray-400"
           }`}
         >
-          <ThumbsDown className="h-3.5 w-3.5" />
+          <ThumbsDown aria-hidden="true" className="h-3.5 w-3.5" />
           <span>Not helpful</span>
         </button>
         <button
           type="button"
           onClick={onRegenerate}
           disabled={!canRegenerate}
+          aria-label="Regenerate response"
+          title="Regenerate response"
           className="flex items-center space-x-1 text-xs text-gray-400 hover:text-white disabled:opacity-40 disabled:hover:text-gray-400"
         >
-          <RefreshCw className="h-3.5 w-3.5" />
+          <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
           <span>Regenerate</span>
         </button>
+        {onSelectVersion && (
+          <ResponseVersionSwitcher
+            activeIndex={activeVersion}
+            total={versionCount}
+            disabled={isBusy}
+            onSelect={(index) => onSelectVersion(message.id, index)}
+          />
+        )}
+        {onToggleCompare && (
+          <button
+            type="button"
+            aria-pressed={selectedForComparison}
+            aria-label={selectedForComparison ? "Remove from comparison" : "Select to compare"}
+            onClick={() => onToggleCompare(message.id)}
+            className={`flex items-center space-x-1 text-xs hover:text-white ${
+              selectedForComparison ? "text-purple-300" : "text-gray-400"
+            }`}
+          >
+            <Columns2 className="h-3.5 w-3.5" />
+            <span>{selectedForComparison ? "Selected" : "Compare"}</span>
+          </button>
+        )}
         {onReply && message.replyCount ? (
           <button
             type="button"
