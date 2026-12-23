@@ -1,7 +1,12 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { clearChatDraft, getChatDraft, setChatDraft } from "@/utils/format";
+import {
+  archiveChatDraft,
+  clearChatDraft,
+  getChatDraft,
+  setChatDraft,
+} from "@/utils/format";
 import { ChatDraftComposer } from "./ChatDraftComposer";
 
 function memoryStorage() {
@@ -77,5 +82,31 @@ describe("ChatDraftComposer", () => {
     expect(getChatDraft("conv-a")).toBe("keep this");
     expect(getChatDraft("conv-b")).toBe("");
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
+  });
+
+  it("restores an earlier draft and exposes an explicit history clear control", () => {
+    archiveChatDraft("conv-history", "earlier prompt", 1);
+    setChatDraft("conv-history", "current prompt", 2);
+    render(<ComposerHarness conversationId="conv-history" />);
+
+    fireEvent.click(screen.getByText("Draft history (1)"));
+    fireEvent.click(screen.getByRole("button", { name: "Restore draft: earlier prompt" }));
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("earlier prompt");
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear draft history" }));
+    expect(screen.queryByText(/Draft history/)).not.toBeInTheDocument();
+  });
+
+  it('shows attachment review when the composer receives an upload handler', () => {
+    render(
+      <ChatDraftComposer
+        conversationId="conv-files"
+        value=""
+        onChange={() => {}}
+        onAttachmentsConfirmed={() => {}}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'Add files' })).toBeInTheDocument();
   });
 });

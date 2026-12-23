@@ -2,7 +2,7 @@
 import React, { useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useAppDispatch } from "@/store";
+import { useAppDispatch, useAppSelector } from "@/store";
 import { register as registerUser, REGISTER_FIELDS } from "@/store/slices/authSlice";
 import { applyAuthErrors } from "@/components/auth/applyAuthErrors";
 import { registerSchema } from "@/utils/validation";
@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { GoogleSignInButton } from "@/components/auth/GoogleSignIn";
 import { PasswordStrengthMeter } from "@/components/auth/(register)/passwordStrengthMeter";
-import { Eye, EyeOff, ArrowRight } from "lucide-react";
+import { Eye, EyeOff, ArrowRight, KeyRound } from "lucide-react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import toast from "react-hot-toast";
@@ -18,6 +18,7 @@ import { isTerminalAuthError, useClearPasswordOnLeave } from "@/components/auth/
 import { authService, toAuthPayload } from "@/services/auth.service";
 import { useT } from "@/lib/i18n/useT";
 import { LiveAnnouncer, SILENT_TOAST, type Announcement } from "@/components/ui/LiveAnnouncer";
+import { isPasskeySupported } from "@/utils/passkey";
 
 interface RegisterFormData {
   email: string;
@@ -33,6 +34,8 @@ export function RegisterForm() {
   // Translated workflow strings (#292)
   const { t, tv, language } = useT();
   const [announcement, setAnnouncement] = useState<Announcement | null>(null);
+  const [registeredEmail, setRegisteredEmail] = useState("");
+  const [passkeyLoading, setPasskeyLoading] = useState(false);
 
   const {
     register,
@@ -41,13 +44,14 @@ export function RegisterForm() {
     setError,
     setValue,
     setFocus,
+    reset,
     formState: { errors, isSubmitting },
   } = useForm<RegisterFormData>({
     resolver: zodResolver(registerSchema),
   });
 
-  // Never leave a submitted password behind after leaving the page or a bfcache restore (#253)
-  useClearPasswordOnLeave(() => setValue("password", ""));
+  // Clear the abandoned registration draft without touching account preferences (#507)
+  useClearPasswordOnLeave(() => reset());
 
   const passwordValue = watch("password") ?? "";
 
@@ -63,7 +67,7 @@ export function RegisterForm() {
       await dispatch(registerUser(cleanData)).unwrap();
       toast.success(t("auth.registerSuccess"), SILENT_TOAST);
       setAnnouncement({ text: "Account created.", tone: "polite" });
-      router.push("/chat");
+      setRegisteredEmail(cleanData.email);
     } catch (error: unknown) {
       // Privacy-safe: the toast is always the generic message. Server field errors are attached
       // to inputs only when they can't reveal whether an account exists (e.g. password rules) (#258).
@@ -77,6 +81,25 @@ export function RegisterForm() {
         setValue("password", "");
         setFocus("password");
       }
+    }
+  };
+
+  const handlePasskeySetup = async () => {
+    if (!isPasskeySupported()) {
+      setAnnouncement({ text: "Passkeys are not supported by this browser.", tone: "assertive" });
+      return;
+    }
+    setPasskeyLoading(true);
+    try {
+      await authService.registerPasskey(registeredEmail);
+      toast.success("Passkey registered", SILENT_TOAST);
+      setAnnouncement({ text: "Passkey registered.", tone: "polite" });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : "Passkey setup is unavailable. You can continue with your existing sign-in method.";
+      toast.error(message, SILENT_TOAST);
+      setAnnouncement({ text: message, tone: "assertive" });
+    } finally {
+      setPasskeyLoading(false);
     }
   };
 
@@ -98,6 +121,21 @@ export function RegisterForm() {
 
       {/* Announces registration progress and outcome once; the toasts are silent to screen readers (#307) */}
       <LiveAnnouncer announcement={announcement} />
+      {registeredEmail && (
+        <div className="mb-6 rounded-lg border border-white/10 bg-white/5 p-4">
+          <p className="text-sm text-white">Add a passkey for faster sign-in?</p>
+          <p className="mt-1 text-xs text-white/50">This is optional. Password sign-in remains available.</p>
+          <div className="mt-3 flex gap-2">
+            {isPasskeySupported() && (
+              <Button type="button" variant="secondary" size="sm" onClick={() => void handlePasskeySetup()} disabled={passkeyLoading}>
+                <KeyRound className="mr-2 h-4 w-4" aria-hidden="true" />
+                {passkeyLoading ? "Setting up…" : "Set up passkey"}
+              </Button>
+            )}
+            <Button type="button" variant="ghost" size="sm" onClick={() => router.push("/chat")}>Continue</Button>
+          </div>
+        </div>
+      )}
       <form onSubmit={handleSubmit(onSubmit, onInvalid)} noValidate className="space-y-6">
         <div>
           <label

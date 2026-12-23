@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { Provider } from "react-redux";
 import { configureStore } from "@reduxjs/toolkit";
 import type { ReactNode } from "react";
@@ -33,9 +33,76 @@ function renderAgentMessage(message = agentMessage) {
   return store;
 }
 
-beforeEach(() => vi.clearAllMocks());
+let originalClipboard: Clipboard | undefined;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  originalClipboard = navigator.clipboard;
+});
+
+afterEach(() => {
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: originalClipboard,
+  });
+});
 
 describe("AgentMessage regenerate", () => {
+  it("keeps response actions named while hiding their decorative icons", () => {
+    renderAgentMessage({ ...agentMessage, replyCount: 2 });
+
+    for (const name of ["Copy response", "Copy selected text", "Helpful", "Not helpful", "Regenerate response"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+      if (name === "Copy response" || name === "Copy selected text" || name === "Regenerate response") {
+        expect(button).toHaveAttribute("title", name);
+      }
+    }
+
+    expect(screen.getByRole("button", { name: "2 replies" })).toBeInTheDocument();
+  });
+
+  it("copies only selected text inside the rendered response body", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const onCopy = vi.fn();
+    const store = configureStore({ reducer: { chat: chatReducer } });
+    render(
+      <Provider store={store}>
+        <AgentMessage message={agentMessage} onCopy={onCopy} />
+      </Provider>,
+    );
+
+    const range = document.createRange();
+    range.selectNodeContents(screen.getByText("Previous answer"));
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    fireEvent(document, new Event("selectionchange"));
+
+    const copySelectionButton = screen.getByRole("button", { name: "Copy selected text" });
+    expect(copySelectionButton).toBeEnabled();
+    fireEvent.click(copySelectionButton);
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("Previous answer"));
+    expect(onCopy).toHaveBeenCalledWith("Previous answer");
+  });
+
+  it("does not enable selection copy for text outside the response body", () => {
+    renderAgentMessage();
+    const range = document.createRange();
+    range.selectNodeContents(screen.getByText("Helpful"));
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    fireEvent(document, new Event("selectionchange"));
+
+    expect(screen.getByRole("button", { name: "Copy selected text" })).toBeDisabled();
+  });
+
   it("dispatches regenerate exactly once", () => {
     const onRegenerate = vi.fn();
     const store = configureStore({ reducer: { chat: chatReducer } });

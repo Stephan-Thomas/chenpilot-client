@@ -42,9 +42,12 @@ export interface AgentStreamOptions {
   onDelta?: (text: string) => void;
   /** Aborting cancels the request and stops further `onDelta` calls. */
   signal?: AbortSignal;
+  /** Called with a sanitized tool category and status while the agent works (#679). */
+  onToolActivity?: (activity: ToolActivityItem) => void;
 }
 
 import { parseAgentEnvelope, protocolErrorResult } from './agentEnvelope';
+import type { ToolActivityItem } from '@/utils/toolActivity';
 
 interface TimedResult {
   ok: boolean;
@@ -432,20 +435,6 @@ class AgentService {
    * or null when nothing answered.
    */
   async healthCheck(): Promise<AgentHealthCheck> {
-    try {
-      // Since the experimental backend doesn't have a /health endpoint,
-      // we'll try to make a simple request to test connectivity
-      // We'll use a HEAD request to avoid authentication issues
-      await this.api.request({
-        method: 'HEAD',
-        url: '/',
-        timeout: 5000
-      });
-      
-      this.isConnected = true;
-    } catch {
-      this.isConnected = false;
-    }
     const timestamp = () => new Date().toISOString();
     const finish = (result: AgentHealthCheck): AgentHealthCheck => {
       this.isConnected = result.status !== 'unhealthy';
@@ -465,7 +454,7 @@ class AgentService {
         healthEndpointSupported: true,
         responseTimeMs: health.elapsedMs,
         services: {
-          agent: { status: status === 'healthy' ? 'up' : status === 'degraded' ? 'degraded' : 'down', responseTime: health.elapsedMs },
+          agent: { status: status === 'healthy' ? 'up' : status === 'degraded' ? 'degraded' : 'down', responseTime: health.elapsedMs ?? undefined },
         },
       });
     }
@@ -480,7 +469,7 @@ class AgentService {
           probe: 'connectivity',
           healthEndpointSupported: false,
           responseTimeMs: probe.elapsedMs,
-          services: { agent: { status: 'up', responseTime: probe.elapsedMs } },
+          services: { agent: { status: 'up', responseTime: probe.elapsedMs ?? undefined } },
         });
       }
       return finish(outage(timestamp(), 'connectivity', false, probe));
@@ -497,7 +486,7 @@ class AgentService {
         healthEndpointSupported: true,
         responseTimeMs: health.elapsedMs,
         reason: status === 'unhealthy' ? 'server_error' : undefined,
-        services: { agent: { status: status === 'degraded' ? 'degraded' : 'down', responseTime: health.elapsedMs } },
+        services: { agent: { status: status === 'degraded' ? 'degraded' : 'down', responseTime: health.elapsedMs ?? undefined } },
       });
     }
 
@@ -791,7 +780,7 @@ class AgentService {
    * @throws {StreamingUnsupportedError} When the endpoint is missing (404/405/501) or does not answer with SSE.
    */
   async streamQuery(request: AgentQueryRequest, options: AgentStreamOptions = {}): Promise<AgentQueryResponse> {
-    const { onDelta, signal } = options;
+    const { onDelta, onToolActivity, signal } = options;
     const response = await fetch(`${this.baseURL.replace(/\/$/, '')}/query/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
@@ -823,6 +812,9 @@ class AgentService {
           if (event.type === 'delta') {
             assertNotAborted(signal);
             if (text.apply(event)) onDelta?.(text.value);
+          } else if (event.type === 'tool') {
+            assertNotAborted(signal);
+            onToolActivity?.(event.activity);
           } else if (event.type === 'final') {
             return { result: event.result };
           } else {

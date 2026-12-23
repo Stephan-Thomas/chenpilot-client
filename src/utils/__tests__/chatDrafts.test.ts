@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   CHAT_DRAFTS_STORAGE_KEY,
+  archiveChatDraft,
   clearChatDraft,
+  clearChatDraftHistory,
   getChatDraft,
+  getChatDraftHistory,
   pruneChatDrafts,
   readChatDrafts,
   setChatDraft,
@@ -72,5 +75,20 @@ describe("chat drafts", () => {
     clearChatDraft("sent");
     expect(getChatDraft("keep")).toBe("other conversation");
     expect(getChatDraft("sent")).toBe("");
+  });
+
+  it("keeps a bounded draft history and clears it without removing the current draft", () => {
+    setChatDraft("conv-a", "current", 20);
+    for (let index = 0; index < 12; index += 1) {
+      archiveChatDraft("conv-a", `previous ${index}`, index);
+    }
+
+    expect(getChatDraftHistory("conv-a")).toHaveLength(10);
+    expect(getChatDraftHistory("conv-a")[0].text).toBe("previous 2");
+    expect(getChatDraftHistory("conv-a").at(-1)?.text).toBe("previous 11");
+
+    clearChatDraftHistory("conv-a");
+    expect(getChatDraftHistory("conv-a")).toEqual([]);
+    expect(getChatDraft("conv-a")).toBe("current");
   });
 });

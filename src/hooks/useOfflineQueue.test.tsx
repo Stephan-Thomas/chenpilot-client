@@ -3,7 +3,10 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { blockRealNetwork } from '@/test/networkGuard';
 
 const { state, dispatch, sendImpl } = vi.hoisted(() => ({
-  state: { chat: { isOnline: false, messageQueue: [] as Array<{ id: string; query: string; timestamp: string }>, error: null } },
+  state: {
+    chat: { isOnline: false, messageQueue: [] as Array<{ id: string; query: string; timestamp: string }>, error: null },
+    auth: { user: { id: 'user-1' } },
+  },
   dispatch: vi.fn(),
   sendImpl: vi.fn(),
 }));
@@ -42,6 +45,7 @@ describe('useOfflineQueue replay (#290)', () => {
     });
     state.chat.isOnline = false;
     state.chat.messageQueue = [];
+    localStorage.setItem('offlineQueueOwnerId', 'user-1');
   });
 
   afterEach(() => {
@@ -100,5 +104,41 @@ describe('useOfflineQueue replay (#290)', () => {
 
     await waitFor(() => expect(dequeuedIds()).toEqual(['a', 'b', 'c']));
     expect(sentIds()).toEqual(['a', 'b', 'c']);
+  });
+});
+
+describe('useOfflineQueue allowlist (#280)', () => {
+  beforeEach(() => {
+    dispatch.mockReset().mockImplementation((action: unknown) => action);
+    state.chat.isOnline = false;
+    state.chat.messageQueue = [];
+  });
+
+  it('queues a chat message', () => {
+    const { result } = renderHook(() => useOfflineQueue());
+    const id = result.current.queueMessageForSending('hello');
+    expect(id).toMatch(/^queued_/);
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: 'chat/queueMessage' }));
+  });
+
+  it.each(['payment', 'transaction_signing', 'something_new'])('refuses %s without queueing', (kind) => {
+    const { result } = renderHook(() => useOfflineQueue());
+    expect(result.current.queueMessageForSending('x', kind as never)).toBeNull();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('reports the replay outcome', async () => {
+    sendImpl.mockReset().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('boom'));
+    dispatch.mockImplementation((action: { type: string; arg?: unknown }) =>
+      action?.type === 'test/send' ? { unwrap: () => sendImpl(action.arg) } : action,
+    );
+    state.chat.isOnline = true;
+    state.chat.messageQueue = [
+      { id: 'a', query: 'a', timestamp: new Date().toISOString() },
+      { id: 'b', query: 'b', timestamp: new Date().toISOString() },
+    ];
+    localStorage.setItem('offlineQueueOwnerId', 'user-1');
+    const { result } = renderHook(() => useOfflineQueue());
+    await waitFor(() => expect(result.current.replayOutcome).toEqual({ sent: 1, failed: 1, errors: ['boom'] }));
   });
 });

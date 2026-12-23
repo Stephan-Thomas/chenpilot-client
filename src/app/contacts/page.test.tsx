@@ -1,16 +1,23 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import ContactsPage from './page';
+import toast from 'react-hot-toast';
 import type { Contact } from '@/types';
 
-const mockPush = vi.fn();
-const { mockGetContacts } = vi.hoisted(() => ({ mockGetContacts: vi.fn() }));
-
-vi.mock('next/navigation', () => ({
-  useRouter: () => ({ push: mockPush }),
-  usePathname: () => '/contacts',
+const { mockPush, mockReplace, mockGetContacts } = vi.hoisted(() => ({
+  mockPush: vi.fn(),
+  mockReplace: vi.fn(),
+  mockGetContacts: vi.fn(),
 }));
+
+vi.mock('next/navigation', () => {
+  const router = { push: mockPush, replace: mockReplace };
+  return {
+    useRouter: () => router,
+    usePathname: () => '/contacts',
+  };
+});
 
 vi.mock('react-hot-toast', () => ({
   default: {
@@ -53,7 +60,8 @@ describe('#343 — ContactsPage Component Tests', () => {
       id: 'contact-1',
       name: 'Alice Stark',
       address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-      tokenType: 'STRK' as const,
+      tokenType: 'XLM' as const,
+      labels: ['friends', 'vip'],
       createdAt: '2025-01-01T00:00:00.000Z',
       updatedAt: '2025-01-01T00:00:00.000Z',
     },
@@ -98,7 +106,7 @@ describe('#343 — ContactsPage Component Tests', () => {
     render(<ContactsPage />);
 
     expect(screen.getByText('Loading...')).toBeInTheDocument();
-    expect(mockPush).toHaveBeenCalledWith('/auth/login');
+    expect(mockReplace).toHaveBeenCalledWith('/auth/login');
   });
 
   it('renders loading indicator when contacts are loading', () => {
@@ -139,6 +147,31 @@ describe('#343 — ContactsPage Component Tests', () => {
     );
   });
 
+  it('renders contact labels/tags when present', () => {
+    render(<ContactsPage />);
+    expect(screen.getByText('friends')).toBeInTheDocument();
+    expect(screen.getByText('vip')).toBeInTheDocument();
+  });
+
+  it('names each icon-only contact action and hides its decorative icon', () => {
+    render(<ContactsPage />);
+
+    for (const contactName of ['Alice Stark', 'Bob Lumens']) {
+      const actionNames = [
+        `Edit contact ${contactName}`,
+        `Delete contact ${contactName}`,
+        `Copy full address for ${contactName}`,
+        `Show QR code for ${contactName}`,
+      ];
+
+      for (const name of actionNames) {
+        const button = screen.getByRole('button', { name });
+        expect(button).toHaveAttribute('title', name);
+        expect(button.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+      }
+    }
+  });
+
   it('aborts the contacts request when the route unmounts', async () => {
     mockGetContacts.mockImplementationOnce(
       () => new Promise(() => {}),
@@ -174,7 +207,7 @@ describe('#343 — ContactsPage Component Tests', () => {
           id: 'mock-new-id',
           name: 'Charlie New',
           address: 'GCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC',
-          tokenType: 'STRK',
+          tokenType: 'XLM',
         }),
       });
 
@@ -316,42 +349,39 @@ describe('#343 — ContactsPage Component Tests', () => {
   });
 
   describe('Delete Contact Workflow & Confirmation Behavior', () => {
-    it('aborts deletion when user cancels the confirmation dialog', async () => {
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
-
-      render(<ContactsPage />);
-
-      // Find delete buttons
-      const deleteButtons = screen.getAllByRole('button').filter((btn) =>
+    const findDeleteButtons = () =>
+      screen.getAllByRole('button').filter((btn) =>
         btn.className.includes('text-red-600') ||
         btn.innerHTML.includes('lucide-trash')
       );
 
-      fireEvent.click(deleteButtons[0]);
+    it('does not dispatch deletion when the user cancels the confirmation dialog', async () => {
+      render(<ContactsPage />);
+      mockDispatch.mockClear();
 
-      expect(confirmSpy).toHaveBeenCalledWith('Are you sure you want to delete Alice Stark?');
-      // Dispatch should NOT have been called with deleteContact
+      fireEvent.click(findDeleteButtons()[0]);
+
+      const dialog = screen.getByRole('dialog', { hidden: false });
+      expect(dialog).toHaveTextContent('Alice Stark');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
       expect(mockDispatch).not.toHaveBeenCalled();
       expect(toast.success).not.toHaveBeenCalled();
       expect(toast.error).not.toHaveBeenCalled();
+      expect(screen.queryByRole('dialog', { hidden: false })).not.toBeInTheDocument();
     });
 
     it('dispatches delete and shows success toast when user confirms deletion', async () => {
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
       mockDispatch.mockReturnValue({
         unwrap: () => Promise.resolve('contact-1'),
       });
 
       render(<ContactsPage />);
 
-      const deleteButtons = screen.getAllByRole('button').filter((btn) =>
-        btn.className.includes('text-red-600') ||
-        btn.innerHTML.includes('lucide-trash')
-      );
+      fireEvent.click(findDeleteButtons()[0]);
 
-      fireEvent.click(deleteButtons[0]);
-
-      expect(confirmSpy).toHaveBeenCalledWith('Are you sure you want to delete Alice Stark?');
+      const dialog = screen.getByRole('dialog', { hidden: false });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
 
       await waitFor(() => {
         expect(mockDispatch).toHaveBeenCalled();
@@ -360,19 +390,16 @@ describe('#343 — ContactsPage Component Tests', () => {
     });
 
     it('shows error toast when delete mutation fails after confirmation', async () => {
-      vi.spyOn(window, 'confirm').mockReturnValue(true);
       mockDispatch.mockReturnValue({
         unwrap: () => Promise.reject(new Error('Server failed to delete contact')),
       });
 
       render(<ContactsPage />);
 
-      const deleteButtons = screen.getAllByRole('button').filter((btn) =>
-        btn.className.includes('text-red-600') ||
-        btn.innerHTML.includes('lucide-trash')
-      );
+      fireEvent.click(findDeleteButtons()[0]);
 
-      fireEvent.click(deleteButtons[0]);
+      const dialog = screen.getByRole('dialog', { hidden: false });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
 
       await waitFor(() => {
         expect(toast.error).toHaveBeenCalledWith('Server failed to delete contact');
