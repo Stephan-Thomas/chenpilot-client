@@ -7,11 +7,20 @@ import TrustlinesPanel from '../TrustlinesPanel';
 import accountReducer from '@/store/slices/accountSlice';
 import authReducer from '@/store/slices/authSlice';
 
+vi.mock('@/services/api', () => ({
+  default: {
+    fetchAccountTrustlines: vi.fn(async () => {
+      throw new Error('offline in test');
+    }),
+    setStore: vi.fn(),
+  },
+}));
+
 const createTestStore = (initialAccountState = {}) => {
   return configureStore({
     reducer: {
-      account: accountReducer,
-      auth: authReducer,
+      account: accountReducer as any, // eslint-disable-line @typescript-eslint/no-explicit-any
+      auth: authReducer as any, // eslint-disable-line @typescript-eslint/no-explicit-any
     },
     preloadedState: {
       auth: {
@@ -71,7 +80,7 @@ describe('TrustlinesPanel Component', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders the header and empty state when no trustlines are established', () => {
+  it('renders the header and empty state when no trustlines are established', async () => {
     const store = createTestStore();
     render(
       <Provider store={store}>
@@ -81,7 +90,7 @@ describe('TrustlinesPanel Component', () => {
 
     expect(screen.getByText('Asset Trustlines')).toBeDefined();
     expect(
-      screen.getByText('No Custom Trustlines Established')
+      await screen.findByText('No Custom Trustlines Established')
     ).toBeDefined();
   });
 
@@ -106,6 +115,19 @@ describe('TrustlinesPanel Component', () => {
     expect(screen.getByText('USDC')).toBeDefined();
     expect(screen.getByText('250.75')).toBeDefined();
     expect(screen.getByText('Remove')).toBeDefined();
+  });
+
+  it('shows an asset details view and explicit metadata freshness', async () => {
+    const store = createTestStore({
+      trustlines: [{ assetCode: 'USDC', assetIssuer: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN', balance: '250.75', limit: '1000000' }],
+    });
+    render(<Provider store={store}><TrustlinesPanel /></Provider>);
+
+    fireEvent.click(screen.getByRole('button', { name: 'View USDC asset details' }));
+    expect(await screen.findByRole('dialog')).toHaveTextContent('USDC asset details');
+    expect(screen.getByRole('dialog')).toHaveTextContent('Stellar');
+    expect(screen.getByRole('dialog')).toHaveTextContent('Metadata freshness');
+    expect(screen.getByRole('dialog')).toHaveTextContent('Never refreshed');
   });
 
   it('populates form inputs when clicking a preset badge', () => {

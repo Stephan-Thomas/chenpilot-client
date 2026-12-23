@@ -1,14 +1,11 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { logger } from "../../utils/logger";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import type { Components } from "react-markdown";
 import { ChatMessage } from "@/types";
-import { Bookmark, Copy, Check, Columns2, GitBranch, RefreshCw, ThumbsDown, ThumbsUp } from "lucide-react";
-import { CodeBlock } from "./CodeBlock";
+
 import ExecutionTrace from "./ExecutionTrace";
+import { AgentMarkdown } from "./AgentMarkdown";
 import { useAppDispatch } from "@/store";
 import { setMessageFeedback } from "@/store/slices/chatSlice";
 import { submitFeedback } from "@/services/feedbackService";
@@ -43,68 +40,6 @@ function nestedRecord(record: DataRecord, key: string): DataRecord {
   const value = record[key];
   return isDataRecord(value) ? value : {};
 }
-
-const markdownComponents: Components = {
-  p: ({ children, ...props }) => (
-    <p className="mb-3 last:mb-0" {...props}>
-      {children}
-    </p>
-  ),
-  strong: ({ children, ...props }) => (
-    <strong className="font-semibold text-white" {...props}>
-      {children}
-    </strong>
-  ),
-  em: ({ children, ...props }) => (
-    <em className="italic text-gray-300" {...props}>
-      {children}
-    </em>
-  ),
-  code: ({ className, children, ...props }) => {
-    const inline = !className?.includes('language-');
-    return (
-      <CodeBlock className={className} inline={inline} {...props}>
-        {String(children).replace(/\n$/, '')}
-      </CodeBlock>
-    );
-  },
-  pre: ({ children }) => <>{children}</>,
-  ul: ({ children, ...props }) => (
-    <ul className="mb-3 list-disc list-inside space-y-1" {...props}>
-      {children}
-    </ul>
-  ),
-  ol: ({ children, ...props }) => (
-    <ol className="mb-3 list-decimal list-inside space-y-1" {...props}>
-      {children}
-    </ol>
-  ),
-  li: ({ children, ...props }) => (
-    <li className="text-gray-200" {...props}>
-      {children}
-    </li>
-  ),
-  h1: ({ children, ...props }) => (
-    <h1 className="mb-4 text-2xl font-bold text-white" {...props}>
-      {children}
-    </h1>
-  ),
-  h2: ({ children, ...props }) => (
-    <h2 className="mb-3 text-xl font-bold text-white" {...props}>
-      {children}
-    </h2>
-  ),
-  h3: ({ children, ...props }) => (
-    <h3 className="mb-2 text-lg font-semibold text-white" {...props}>
-      {children}
-    </h3>
-  ),
-  blockquote: ({ children, ...props }) => (
-    <blockquote className="my-4 border-l-4 border-purple-500 pl-4 italic text-gray-300" {...props}>
-      {children}
-    </blockquote>
-  ),
-};
 
 interface AgentMessageProps {
   message: ChatMessage;
@@ -148,9 +83,34 @@ export default function AgentMessage({
   const versionCount = getResponseVersions(message).length;
   const activeVersion = getActiveVersionIndex(message);
   const [copied, setCopied] = useState(false);
+  const [selectedText, setSelectedText] = useState("");
+  const [selectionCopied, setSelectionCopied] = useState(false);
+  const responseContentRef = useRef<HTMLDivElement>(null);
   const [showFeedbackComment, setShowFeedbackComment] = useState(false);
   const [feedbackComment, setFeedbackComment] = useState("");
   const dispatch = useAppDispatch();
+
+  useEffect(() => {
+    const updateSelection = () => {
+      const selection = window.getSelection();
+      const content = responseContentRef.current;
+      if (
+        !selection ||
+        selection.isCollapsed ||
+        !content?.contains(selection.anchorNode) ||
+        !content.contains(selection.focusNode)
+      ) {
+        setSelectedText("");
+        setSelectionCopied(false);
+        return;
+      }
+      setSelectedText(selection.toString());
+      setSelectionCopied(false);
+    };
+
+    document.addEventListener("selectionchange", updateSelection);
+    return () => document.removeEventListener("selectionchange", updateSelection);
+  }, []);
 
   const updateFeedback = (feedback: MessageFeedback | null) => {
     dispatch(setMessageFeedback({ messageId: message.id, feedback }));
@@ -429,45 +389,31 @@ export default function AgentMessage({
     }
   };
 
-  // Track a running offset so each text node in the markdown gets the right
-  // global match index. Re-created on each component render, stable within
-  // the single ReactMarkdown render pass.
-  const offsetTracker = useMemo(
-    () => ({ current: searchMatchOffset }),
-    [searchMatchOffset]
-  );
+  const handleCopySelection = async () => {
+    const selection = window.getSelection();
+    const content = responseContentRef.current;
+    if (
+      !selection ||
+      selection.isCollapsed ||
+      !content?.contains(selection.anchorNode) ||
+      !content.contains(selection.focusNode)
+    ) return;
 
-  /**
-   * Wrap a child string (text node inside a ReactMarkdown component) with
-   * HighlightedText, advancing the running offset by the number of matches.
-   */
-  const wrapChildren = (children: React.ReactNode): React.ReactNode => {
-    if (!searchQuery) return children;
-    if (typeof children === 'string') {
-      const matchCount = findMatches(children, searchQuery).length;
-      const offset = offsetTracker.current;
-      offsetTracker.current += matchCount;
-      return (
-        <HighlightedText
-          text={children}
-          query={searchQuery}
-          activeIndex={searchActiveIndex}
-          matchOffset={offset}
-        />
-      );
+    const text = selection.toString();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setSelectionCopied(true);
+      onCopy?.(text);
+      setTimeout(() => setSelectionCopied(false), 2000);
+    } catch (error) {
+      console.error("Failed to copy selected text:", error);
     }
-    return children;
   };
 
   return (
     <div className="text-white text-start group relative">
-      <div className="prose prose-invert prose-lg max-w-none leading-relaxed pe-8">
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          components={markdownComponents}
-        >
-          {renderContent()}
-        </ReactMarkdown>
+      <div ref={responseContentRef} className="prose prose-invert prose-lg max-w-none leading-relaxed pe-8">
         <AgentMarkdown>{renderContent()}</AgentMarkdown>
       </div>
 
@@ -509,6 +455,22 @@ export default function AgentMessage({
             <Copy aria-hidden="true" className="h-3.5 w-3.5" />
           )}
           <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+        <button
+          type="button"
+          onClick={handleCopySelection}
+          onMouseDown={(event) => event.preventDefault()}
+          disabled={!selectedText}
+          aria-label={selectionCopied ? "Selected text copied" : "Copy selected text"}
+          title="Copy selected text"
+          className="flex items-center space-x-1 text-xs text-gray-400 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {selectionCopied ? (
+            <Check aria-hidden="true" className="h-3.5 w-3.5" />
+          ) : (
+            <Copy aria-hidden="true" className="h-3.5 w-3.5" />
+          )}
+          <span>{selectionCopied ? "Selection copied" : "Copy selection"}</span>
         </button>
         {onToggleBookmark && (
           <button

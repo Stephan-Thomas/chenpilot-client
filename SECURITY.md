@@ -86,6 +86,11 @@ These are all the keys the client reads or writes. The source of truth is `STORA
 | `user_data` | localStorage | `store/slices/authSlice.ts` | Until logout or refresh failure | ✅ | Personal | Minimized profile: id, name, email, account flags. **No wallet address or public key** (see below) |
 | `session_expiration` | localStorage | `services/sessionService.ts` | Until logout or session end | ✅ | Personal | Expiry timestamp for cross-tab session sync |
 | `trusted_session_labels` | localStorage | `utils/sessionLabels.ts` | Until logout or label removal | ✅ | Personal | User-defined labels keyed by server session id; no additional device metadata |
+| `pinned_contacts_by_account` | localStorage | `utils/pinnedContacts.ts` | Until logout or pin removal | ✅ | Personal | Contact ids pinned under the current signed-in account |
+| `hide-zero-wallet-assets` | localStorage | `components/dashboard/TrustlinesPanel.tsx` | Persistent | ❌ | Preference | Whether zero-balance trustline assets are hidden from wallet views |
+| `transaction_private_annotations` | localStorage | `utils/transactionAnnotations.ts` | Until logout or explicit deletion | ✅ | Personal | Private category and note values keyed by transaction hash; never changes ledger fields |
+| `linked_wallet_accounts` | localStorage | `utils/walletAccounts.ts` | Until logout or account removal | ✅ | Personal | Locally linked Stellar account addresses, labels, and capability snapshots |
+| `active_wallet_account_id` | localStorage | `utils/walletAccounts.ts` | Until logout or active account switch | ✅ | Personal | Id of the locally active linked wallet account |
 | `refresh_token` | localStorage | `services/api.ts` | Legacy: never written, only removed | ✅ | Credential | Refresh tokens are HTTP-only cookies |
 | `chat_history` | localStorage | `store/slices/chatSlice.ts` | Until logout or chat deletion | ✅ | Personal | Messages per conversation; prompts can include wallet addresses and amounts |
 | `chat_last_synced_at` | localStorage | `store/slices/chatSlice.ts` | Until logout | ✅ | Personal | Time live chat data was last received (#289) |
@@ -96,6 +101,9 @@ These are all the keys the client reads or writes. The source of truth is `STORA
 | `mfa_recovery_codes` | localStorage + sessionStorage | `services/auth.service.ts` | Never written; removed defensively when MFA setup is cancelled | ✅ | Credential | Must never hold MFA recovery codes |
 | `mfa_recovery_acknowledged` | localStorage | `utils/recoveryReadiness.ts` | Until logout or new recovery-code generation | ✅ | Personal | Boolean acknowledgement only; never contains recovery codes |
 | `notification_history` | localStorage | `store/slices/uiSlice.ts` | Until logout or user clear | ✅ | Personal | Non-sensitive notification history metadata (transaction outcomes, agent status events) |
+| `asset_metadata_snapshots` | localStorage | `utils/assetMetadata.ts` | Persistent until refresh or manual removal | ❌ | Preference | Asset issuer/code metadata refresh timestamps and optional display names |
+| `asset_user_groups` | localStorage | `utils/assetGrouping.ts` | Persistent | ❌ | Preference | User-selected asset category labels keyed by asset code and issuer |
+| `hidden-wallet-assets` | localStorage | `components/dashboard/TrustlinesPanel.tsx` | Persistent | ❌ | Preference | JSON list of wallet asset identifiers hidden from summaries |
 | `theme` | localStorage | `store/slices/uiSlice.ts`, `ThemeProvider` | Persistent | ❌ | Preference | `light` / `dark` |
 | `language_by_user` | localStorage | `lib/i18n/languagePreference.ts` | Persistent | ❌ | Preference | Map of user id → chosen UI language (#291) |
 | `translation_language` | localStorage | `store/slices/uiSlice.ts` | Persistent | ❌ | Preference | Language messages are translated into (#83) |

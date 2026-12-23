@@ -15,6 +15,8 @@ import {
   formatTokenAmount,
   formatTransactionAmount as formatLocaleAmount,
   formatTransactionDate,
+  formatTransactionDateGroupHeading,
+  getTransactionCalendarDateKey,
   formatTransactionFee,
   ASSET_PRECISION,
   FormatAmountOptions,
@@ -50,6 +52,8 @@ export interface TransactionTableProps {
   locale?: string;
   activeAccountAddress?: string;
   accountAddress?: string;
+  /** Timezone used to define calendar-day groups; defaults to the app's UTC policy. */
+  timeZone?: string;
 }
 
 const OPERATION_TYPE_LABELS: Record<StellarOperationType, string> = {
@@ -427,13 +431,48 @@ export default function TransactionTable({
   locale,
   activeAccountAddress,
   accountAddress,
+  timeZone,
 }: TransactionTableProps) {
   const [selectedTransaction, setSelectedTransaction] = useState<StellarTransaction | null>(null);
   const selectedRowRef = useRef<HTMLTableRowElement | null>(null);
-  const reduxLanguage = useAppSelector((state) => state.ui?.language) as Language | undefined;
-  const currentLanguage = language || reduxLanguage || 'en';
-
   const reduxContext = useContext(ReactReduxContext);
+
+  let reduxLanguage: Language | undefined;
+  try {
+    // eslint-disable-next-line react-hooks/rules-of-hooks
+    reduxLanguage = useAppSelector((state) => state.ui?.language) as Language | undefined;
+  } catch {
+    reduxLanguage = undefined;
+  }
+  const currentLanguage = language || reduxLanguage || 'en';
+  const resolvedTimeZone = timeZone || 'UTC';
+
+  // Horizon returns transactions newest-first. Keep that order and insert a
+  // single heading whenever the UTC (or explicitly supplied) calendar day changes.
+  const transactionGroups: Array<{
+    key: string | null;
+    label: string;
+    transactions: StellarTransaction[];
+  }> = [];
+
+  for (const transaction of transactions) {
+    const key = getTransactionCalendarDateKey(transaction.created_at, resolvedTimeZone);
+    const currentGroup = transactionGroups[transactionGroups.length - 1];
+
+    if (!currentGroup || currentGroup.key !== key) {
+      transactionGroups.push({
+        key,
+        label: formatTransactionDateGroupHeading(transaction.created_at, {
+          language: currentLanguage,
+          locale,
+          timeZone: resolvedTimeZone,
+        }),
+        transactions: [transaction],
+      });
+    } else {
+      currentGroup.transactions.push(transaction);
+    }
+  }
 
   const storeState = reduxContext?.store?.getState?.() as
     | {
@@ -448,6 +487,9 @@ export default function TransactionTable({
             address?: string;
             publicKey?: string;
           };
+        };
+        ui?: {
+          language?: Language;
         };
       }
     | undefined;
@@ -540,7 +582,7 @@ export default function TransactionTable({
   const getStatusDisplay = (tx: StellarTransaction) => {
     // Use explicit status field if available, otherwise derive from successful flag
     const status = tx.status || (tx.successful ? 'success' : 'failed');
-    
+
     switch (status) {
       case 'success':
         return (
@@ -648,7 +690,14 @@ export default function TransactionTable({
             </thead>
 
             <tbody>
-              {transactions.map((tx) => {
+              {transactionGroups.map((group, groupIndex) => (
+                <React.Fragment key={`${group.key ?? 'unknown'}-${groupIndex}`}>
+                  <tr data-testid="transaction-date-group" className="border-b border-gray-800 bg-gray-900/40">
+                    <th scope="rowgroup" colSpan={8} className="px-4 py-2 text-left text-xs font-semibold tracking-wide text-gray-300">
+                      {group.label}
+                    </th>
+                  </tr>
+                  {group.transactions.map((tx) => {
                 const direction = getTransactionDirection(
                   tx,
                   resolvedActiveAddress
@@ -775,63 +824,6 @@ export default function TransactionTable({
                                   : 'text-gray-300'
                           }`}
 
-                        />
-                      </div>
-                      <div>
-                        <p className="font-medium text-white">
-                          {getOperationType(tx.operations)}
-                        </p>
-                        <p className="text-xs text-gray-400">
-                          {tx.operation_count}
-                          {tx.operation_count === 1 ? ' op' : ' ops'}
-                        </p>
-                      </div>
-                    </div>
-                  </td>
-                  <td className="py-3 px-4">
-                    <button
-                      onClick={() => handleCopyHash(tx.hash)}
-                      className="font-mono text-xs text-blue-400 hover:text-blue-300 truncate max-w-xs"
-                      title={tx.hash}
-                    >
-                      {formatAddress(tx.hash)}
-                    </button>
-                  </td>
-                  <td className="py-3 px-4">
-                    <span className="text-gray-300">
-                      {getOperationDetails(tx.operations) || '-'}
-                    </span>
-                  </td>
-                  <td className="py-3 px-4">
-                    <span className="text-gray-300">#{tx.ledger}</span>
-                  </td>
-                  <td className="py-3 px-4">
-                    <span className="text-gray-300">
-                      {new Date(tx.created_at).toLocaleDateString('en-US', {
-                        month: 'short',
-                        day: 'numeric',
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </span>
-                  </td>
-                  <td className="py-3 px-4">
-                    {getStatusDisplay(tx)}
-                  </td>
-                  <td className="py-3 px-4 text-right">
-                    <a
-                      href={getTransactionExplorerUrl(tx.hash)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center space-x-1 px-2 py-1 rounded bg-gray-800 hover:bg-gray-700 transition-colors text-xs text-blue-400 hover:text-blue-300"
-                    >
-                      <span>View</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  </td>
-                </tr>
-              ))}
-
                         >
                           {formattedAmount}
                         </span>
@@ -882,26 +874,13 @@ export default function TransactionTable({
                         {formatTransactionDate(tx.created_at, {
                           language: currentLanguage,
                           locale,
+                          timeZone: resolvedTimeZone,
                         })}
                       </span>
                     </td>
 
                     <td className="py-3 px-4">
-                      {tx.successful ? (
-                        <div className="flex items-center space-x-1">
-                          <Check className="h-4 w-4 text-green-400" />
-                          <span className="text-green-400 font-medium">
-                            Success
-                          </span>
-                        </div>
-                      ) : (
-                        <div className="flex items-center space-x-1">
-                          <AlertCircle className="h-4 w-4 text-red-400" />
-                          <span className="text-red-400 font-medium">
-                            Failed
-                          </span>
-                        </div>
-                      )}
+                      {getStatusDisplay(tx)}
                     </td>
 
                     <td className="py-3 px-4 text-right">
@@ -919,7 +898,8 @@ export default function TransactionTable({
                   </tr>
                 );
               })}
-
+                </React.Fragment>
+              ))}
             </tbody>
           </table>
         </div>

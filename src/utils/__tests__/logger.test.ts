@@ -147,7 +147,7 @@ describe("logger & high-cardinality log protection (#924)", () => {
     });
 
     it("allows content only when opted in and never in production", () => {
-      process.env.NODE_ENV = "development";
+      (process.env as Record<string, string | undefined>).NODE_ENV = "development";
       delete process.env.NEXT_PUBLIC_LOG_AGENT_CONTENT;
       expect(isContentLoggingEnabled()).toBe(false);
 
@@ -155,7 +155,7 @@ describe("logger & high-cardinality log protection (#924)", () => {
       expect(isContentLoggingEnabled()).toBe(true);
       expect((sanitizeLogValue({ query: "hello" }) as Record<string, unknown>).query).toBe("hello");
 
-      process.env.NODE_ENV = "production";
+      (process.env as Record<string, string | undefined>).NODE_ENV = "production";
       expect(isContentLoggingEnabled()).toBe(false);
     });
 

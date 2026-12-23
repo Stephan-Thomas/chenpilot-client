@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Bookmark, Send, Mic, Square, Sun, Info, NotebookPen } from "lucide-react";
+import { Bookmark, Send, Mic, Square, Sun, Info, NotebookPen, MessageSquare } from "lucide-react";
 import toast from "react-hot-toast";
 import { useAppDispatch, useAppSelector } from "@/store";
 import {
@@ -16,6 +16,7 @@ import {
   saveChatHistory,
   saveConversationLocally,
   setCurrentConversation,
+  setMessageFeedback,
   setMessages,
   setActiveResponseVersion,
 } from "@/store/slices/chatSlice";
@@ -23,38 +24,16 @@ import { useOfflineQueue } from "@/hooks/useOfflineQueue";
 import { useReducedMotion } from "@/hooks/useReducedMotion";
 import { useVoiceRecorder } from "@/hooks/useVoiceRecorder";
 import { AgentToolsMenu } from "@/components/chat/AgentToolsMenu";
+import { ChatDensityToggle } from "@/components/chat/ChatDensityToggle";
 import { ChatDraftComposer } from "@/components/chat/ChatDraftComposer";
 import AgentMessage from "@/components/chat/AgentMessage";
+import { FeedbackHistoryDialog } from "@/components/chat/FeedbackHistoryDialog";
 import UserMessage from "@/components/chat/UserMessage";
 import { OfflineIndicator } from "@/components/chat/OfflineIndicator";
 import { TagWidget } from "@/components/chat/TagWidget";
-import { ResponseComparison } from "@/components/chat/ResponseComparison";
-import { ResponseStyleControl } from "@/components/chat/ResponseStyleControl";
-import { ConversationDetailsPanel } from "@/components/chat/ConversationDetailsPanel";
-import {
-  buildActivityTimeline,
-  resolveParticipants,
-  withoutConversationEvents,
-} from "@/utils/conversationDetails";
-import {
-  getConversationNotificationLevel,
-  setConversationNotificationLevel,
-  type ConversationNotificationLevel,
-} from "@/utils/conversationNotifications";
-import { toggleComparisonSelection } from "@/utils/responseComparison";
-import {
-  DEFAULT_RESPONSE_STYLE,
-  getResponseStyle,
-  setResponseStyle as persistResponseStyle,
-  type ResponseStyle,
-} from "@/utils/responseStyle";
-import { ToolActivitySummary } from "@/components/chat/ToolActivitySummary";
-import { ActionConfirmationDialog, type PendingAgentAction } from "@/components/chat/ActionConfirmationDialog";
-import { SavedMessagesDialog } from "@/components/chat/SavedMessagesDialog";
-import { detectConsequentialActions } from "@/utils/actionConfirmation";
-import { readMessageBookmarks, removeMessageBookmark, toggleMessageBookmark, type MessageBookmark } from "@/utils/messageBookmarks";
-import type { ChatMessage, Conversation } from "@/types";
-import { isMessageWithinEditWindow } from "@/utils/messageEditing";
+import { submitFeedback } from "@/services/feedbackService";
+import { CHAT_DENSITY_STORAGE_KEY, DEFAULT_CHAT_DENSITY, getStoredChatDensity, setStoredChatDensity } from "@/utils/chatDensity";
+import type { ChatDensity } from "@/utils/chatDensity";
 
 export default function ChatEngine() {
   const router = useRouter();
@@ -64,11 +43,11 @@ export default function ChatEngine() {
   const { user } = useAppSelector((state) => state.auth);
   const {
     messages,
+    conversations,
+    chatHistory,
     isLoading: isChatLoading,
     isTyping,
     isOnline,
-    pendingMessages,
-    streamingResponse,
     currentConversation,
     toolActivity,
     continuingMessageId,
@@ -90,6 +69,8 @@ export default function ChatEngine() {
   const [notificationLevel, setNotificationLevelState] = useState<ConversationNotificationLevel>("default");
   const [bookmarks, setBookmarks] = useState<MessageBookmark[]>([]);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [feedbackHistoryOpen, setFeedbackHistoryOpen] = useState(false);
+  const [chatDensity, setChatDensity] = useState<ChatDensity>(DEFAULT_CHAT_DENSITY);
   const [summaryOpen, setSummaryOpen] = useState(false);
   // System events (renames, membership changes) go to the activity timeline, not the transcript (#672)
   const transcriptMessages = withoutConversationEvents(messages);
@@ -136,6 +117,15 @@ export default function ChatEngine() {
   }, [conversationId]);
 
   useEffect(() => {
+    setChatDensity(getStoredChatDensity());
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === CHAT_DENSITY_STORAGE_KEY) setChatDensity(getStoredChatDensity());
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, []);
+
+  useEffect(() => {
     if (!window.location.hash.startsWith("#message-")) return;
     const messageId = decodeURIComponent(window.location.hash.slice("#message-".length));
     document.getElementById(`message-${messageId}`)?.scrollIntoView({ block: "center" });
@@ -149,6 +139,37 @@ export default function ChatEngine() {
   const handleNotificationLevelChange = (level: ConversationNotificationLevel) => {
     setNotificationLevelState(level);
     if (conversationId) setConversationNotificationLevel(conversationId, level);
+  };
+
+  const handleChatDensityChange = (density: ChatDensity) => {
+    setChatDensity(density);
+    setStoredChatDensity(density);
+  };
+
+  const feedbackHistoryConversations = currentConversation &&
+    !conversations.some((conversation) => conversation.id === currentConversation.id)
+    ? [...conversations, currentConversation]
+    : conversations;
+  const feedbackHistory = feedbackHistoryConversations.flatMap((conversation) => {
+    const conversationMessages = conversation.id === currentConversation?.id
+      ? messages
+      : chatHistory[conversation.id] ?? conversation.messages ?? [];
+    return conversationMessages.flatMap((message) => {
+      const feedback = message.metadata?.feedback;
+      return message.type === "agent" && feedback
+        ? [{ conversationId: conversation.id, conversationTitle: conversation.title, message, feedback }]
+        : [];
+    });
+  });
+
+  const handleRemoveFeedback = (feedbackConversationId: string, messageId: string) => {
+    dispatch(setMessageFeedback({
+      conversationId: feedbackConversationId,
+      messageId,
+      feedback: null,
+    }));
+    void submitFeedback(messageId, null);
+    toast.success("Feedback removed");
   };
 
   const handleToggleCompare = (messageId: string) => {
@@ -262,80 +283,7 @@ export default function ChatEngine() {
     toast.success("Copied to clipboard");
   };
 
-  const handleToggleBookmark = (message: ChatMessage) => {
-    if (!currentConversation) return;
-    const alreadySaved = bookmarks.some(
-      (item) => item.conversationId === currentConversation.id && item.message.id === message.id,
-    );
-    setBookmarks(toggleMessageBookmark({
-      conversationId: currentConversation.id,
-      conversationTitle: currentConversation.title || "Conversation",
-      message,
-    }));
-    toast.success(alreadySaved ? "Message removed from saved messages" : "Message saved");
-  };
 
-  const handleBranchFromMessage = (messageId: string) => {
-    if (!currentConversation || isBusy) return;
-    const sourceIndex = messages.findIndex((message) => message.id === messageId);
-    if (sourceIndex < 0) return;
-
-    const branchMessages = messages.slice(0, sourceIndex + 1).map((message) => ({
-      ...message,
-      metadata: message.metadata ? { ...message.metadata } : undefined,
-    }));
-    const now = new Date().toISOString();
-    const branch: Conversation = {
-      id: `conv_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
-      title: `${currentConversation.title || "Conversation"} (branch)`,
-      description: `Branched from ${currentConversation.title || "conversation"}`,
-      isActive: true,
-      createdAt: now,
-      updatedAt: now,
-      userId: currentConversation.userId || user?.id || "anonymous",
-      messageCount: branchMessages.length,
-      branchedFrom: { conversationId: currentConversation.id, messageId },
-    };
-
-    dispatch(saveChatHistory());
-    dispatch(setMessages(branchMessages));
-    dispatch(setCurrentConversation(branch));
-    dispatch(saveConversationLocally(branch));
-    router.push(`/chat/${branch.id}`);
-    toast.success("New branch created from this message");
-  };
-
-  const handleRemoveBookmark = (bookmark: MessageBookmark) => {
-    setBookmarks(removeMessageBookmark(bookmark.conversationId, bookmark.message.id));
-  };
-
-  const handleOpenBookmark = (bookmark: MessageBookmark) => {
-    setBookmarksOpen(false);
-    router.push(`/chat/${bookmark.conversationId}#message-${encodeURIComponent(bookmark.message.id)}`);
-  };
-
-  const summarySources = transcriptMessages
-    .filter((message) => message.type !== "system")
-    .slice(-6);
-
-  const handleMicClick = () => {
-    if (inputValue.trim()) {
-      void handleSendMessage();
-      return;
-    }
-    if (isVoiceSupported) {
-      if (isVoiceRecording) {
-        stopRecording();
-      } else {
-        void startRecording().catch((error: unknown) => {
-          const message = error instanceof Error ? error.message : "Could not start recording.";
-          toast.error(message);
-        });
-      }
-    } else {
-      toast.error("Voice recording is not supported in this browser.");
-    }
-  };
 
   const renderInput = (isSticky = false) => (
     <div className={`w-full ${isSticky ? "max-w-4xl mx-auto px-4 py-6" : "max-w-3xl mb-8"}`}>
@@ -420,6 +368,16 @@ export default function ChatEngine() {
                 <span>Summary</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setFeedbackHistoryOpen(true)}
+              className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-gray-400 transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400"
+              aria-label="Agent response feedback history"
+              title="Agent response feedback history"
+            >
+              <MessageSquare aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>Feedback{feedbackHistory.length ? ` · ${feedbackHistory.length}` : ""}</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -514,7 +472,10 @@ export default function ChatEngine() {
             {renderInput(false)}
           </div>
         ) : (
-          <div className="max-w-4xl mx-auto px-4 py-6 space-y-6">
+          <div className={`max-w-4xl mx-auto px-4 py-6 ${chatDensity === "compact" ? "space-y-3" : "space-y-6"}`}>
+            <div className="flex justify-end">
+              <ChatDensityToggle density={chatDensity} onChange={handleChatDensityChange} />
+            </div>
             {transcriptMessages.map((message) => (
               <div key={message.id} id={`message-${message.id}`} className={`flex ${message.type === "user" ? "justify-end" : "justify-start"}`}>
                 {message.type === "user" ? (
@@ -621,6 +582,14 @@ export default function ChatEngine() {
           onClose={() => setBookmarksOpen(false)}
           onOpen={handleOpenBookmark}
           onRemove={handleRemoveBookmark}
+        />
+      )}
+
+      {feedbackHistoryOpen && (
+        <FeedbackHistoryDialog
+          items={feedbackHistory}
+          onClose={() => setFeedbackHistoryOpen(false)}
+          onRemove={handleRemoveFeedback}
         />
       )}
 

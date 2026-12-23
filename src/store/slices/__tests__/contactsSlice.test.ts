@@ -63,7 +63,7 @@ vi.mock('@/services/api', () => ({
 
 import apiService from '@/services/api';
 
-const mockApi = apiService as {
+const mockApi = apiService as unknown as {
   getContacts: ReturnType<typeof vi.fn>;
   createContact: ReturnType<typeof vi.fn>;
   updateContact: ReturnType<typeof vi.fn>;

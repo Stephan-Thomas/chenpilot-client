@@ -3,6 +3,8 @@ import { Contact, ContactsState, CreateContactRequest, UpdateContactRequest } fr
 import apiService from '@/services/api';
 import { normalizeApiError } from '@/services/apiErrors';
 import { PAGINATION } from '@/constants';
+import { normalizeContactAddress } from '@/utils/validation';
+import { isContactArchived } from '@/utils/contactArchive';
 
 export const paginateContacts = (
   contacts: Contact[],
@@ -16,24 +18,16 @@ export const hasContactAddressChanged = (savedAddress: string, proposedAddress: 
   proposedAddress.trim() !== savedAddress;
 
 export const filterContacts = (contacts: Contact[], searchTerm: string): Contact[] => {
+  const activeContacts = contacts.filter((contact) => !isContactArchived(contact));
   const normalizedTerm = searchTerm.trim().toLowerCase();
-  if (!normalizedTerm) return contacts;
+  if (!normalizedTerm) return activeContacts;
 
-  return contacts.filter((contact) =>
+  return activeContacts.filter((contact) =>
     contact.name.toLowerCase().includes(normalizedTerm) ||
     contact.address.toLowerCase().includes(normalizedTerm) ||
     (contact.note ?? '').toLowerCase().includes(normalizedTerm)
   );
 };
-
-interface ContactsState {
-  list: Contact[];
-  isLoading: boolean;
-  error: string | null;
-  selectedContact: Contact | null;
-  /** Contacts optimistically removed pending backend confirmation. */
-  pendingDeletion: Contact[];
-}
 
 const initialState: ContactsState = {
   list: [],
@@ -57,9 +51,13 @@ const initialState: ContactsState = {
 // Async thunks
 // ---------------------------------------------------------------------------
 
+const OFFLINE_REJECT_MESSAGE = 'You are offline. Contact changes are unavailable until connectivity returns.';
+const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
 export const getContacts = createAsyncThunk(
   'contacts/getContacts',
   async (_, { rejectWithValue, signal }) => {
+    if (isOffline()) return rejectWithValue(OFFLINE_REJECT_MESSAGE);
     try {
       const response = await apiService.getContacts(signal);
       if (!response.success) {
@@ -79,6 +77,7 @@ export const getContacts = createAsyncThunk(
 export const createContact = createAsyncThunk(
   'contacts/createContact',
   async (contactData: CreateContactRequest, { rejectWithValue }) => {
+    if (isOffline()) return rejectWithValue(OFFLINE_REJECT_MESSAGE);
     try {
       const response = await apiService.createContact(contactData);
       if (!response.success) {
@@ -102,12 +101,17 @@ export const createContact = createAsyncThunk(
       updatedAt: new Date().toISOString(),
     };
     return mockContact;
+      const message = error instanceof Error ? error.message : 'Failed to create contact';
+      return rejectWithValue(message);
+    }
+
   }
 );
 
 export const updateContact = createAsyncThunk(
   'contacts/updateContact',
   async ({ id, data }: { id: string; data: UpdateContactRequest }, { rejectWithValue }) => {
+    if (isOffline()) return rejectWithValue(OFFLINE_REJECT_MESSAGE);
     try {
       const response = await apiService.updateContact(id, data);
       if (!response.success) {
@@ -133,12 +137,17 @@ export const updateContact = createAsyncThunk(
       updatedAt: new Date().toISOString(),
     };
     return mockContact;
+      const message = error instanceof Error ? error.message : 'Failed to update contact';
+      return rejectWithValue({ id, message });
+    }
+
   }
 );
 
 export const deleteContact = createAsyncThunk(
   'contacts/deleteContact',
   async (id: string, { rejectWithValue }) => {
+    if (isOffline()) return rejectWithValue(OFFLINE_REJECT_MESSAGE);
     try {
       const response = await apiService.deleteContact(id);
       if (!response.success) {
@@ -381,6 +390,7 @@ const contactsSlice = createSlice({
           state.isLoading = true;
           state.error = null;
         }
+        delete state.mutationError.delete[id];
       })
       .addCase(deleteContact.fulfilled, (state, action) => {
         const id = action.payload;
@@ -412,6 +422,10 @@ const contactsSlice = createSlice({
           state.isLoading = false;
           state.error = message || 'Delete failed';
         }
+        const { id, message } = action.payload as { id: string; message: string };
+        state.mutating.delete = state.mutating.delete.filter((did) => did !== id);
+        state.mutationError.delete[id] = message;
+        state.error = message;
       })
       // Commit Delete Contact
       .addCase(commitDeleteContact.fulfilled, (state, action) => {

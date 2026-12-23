@@ -1,5 +1,4 @@
 import axios, { AxiosInstance, AxiosRequestConfig } from "axios";
-import { getSafeApplicationPath } from "@/utils/safeDestination";
 import {
   correlationIdForError,
   extractCorrelationId,
@@ -18,8 +17,6 @@ import {
   UpdateContactRequest,
   SendPaymentRequest,
   BalanceResponse,
-  AgentQueryRequest,
-  AgentQueryResponse,
   ApiResponse,
   SignInActivityPage,
   ChatHistoryPage,
@@ -45,7 +42,7 @@ import agentService, {
   agentErrorMessage,
   type AgentStreamOptions,
 } from "./agentService";
-import type { AgentStatus } from "@/types/agent";
+import type { AgentStatus, AgentQueryRequest, AgentQueryResponse } from "@/types/agent";
 import { parseAgentEnvelope, protocolErrorResult } from "./agentEnvelope";
 import { tokenRefreshService } from "./tokenRefreshService";
 import type { MissedEventsPage } from "./socketManager";
@@ -57,9 +54,18 @@ import {
   sleep,
   incrementRetryCount,
   retryLabel,
+  RETRY_POLICY,
+  RetryPolicy,
 } from "@/utils/retryUtils";
 import { horizonFetch } from "@/utils/horizonFetch";
 import { buildPaymentIdempotencyKey } from "@/utils/paymentIdempotency";
+import { ApiClient, apiClient } from "./api/client";
+import { AuthApi } from "./api/auth";
+import { WalletApi } from "./api/wallet";
+import { ChatApi } from "./api/chat";
+import { ContactsApi } from "./api/contacts";
+import { LiquidityApi } from "./api/liquidity";
+import { AuditApi } from "./api/audit";
 
 import {
   PaymentOutcomeUnknownError,
@@ -319,24 +325,203 @@ interface PaymentRequestConfig extends AxiosRequestConfig {
  * chat, contacts, liquidity, audit) while retaining a single configured Axios client.
  */
 export class ApiService {
-  public api: AxiosInstance;
-  public auth: AuthApi;
-  public wallet: WalletApi;
-  public chat: ChatApi;
-  public contacts: ContactsApi;
-  public liquidity: LiquidityApi;
-  public audit: AuditApi;
-  private client: ApiClient;
+  private api: AxiosInstance;
+  private token: string | null = null;
+  private retryPolicy: RetryPolicy;
 
-  constructor(client?: ApiClient) {
-    this.client = client ?? new ApiClient();
-    this.api = this.client.api;
-    this.auth = new AuthApi(this.client);
-    this.wallet = new WalletApi(this.client);
-    this.chat = new ChatApi(this.client);
-    this.contacts = new ContactsApi(this.client);
-    this.liquidity = new LiquidityApi(this.client);
-    this.audit = new AuditApi(this.client);
+  constructor(retryPolicy?: Partial<RetryPolicy>) {
+    this.retryPolicy = retryPolicy ? { ...RETRY_POLICY, ...retryPolicy } : { ...RETRY_POLICY };
+    this.loadTokenFromStorage();
+
+    this.api = axios.create({
+      baseURL:
+        process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:2333",
+      timeout: 30000,
+      headers: {
+        "Content-Type": "application/json",
+      },
+    });
+
+    // Attach the current token to outgoing requests.
+    this.api.interceptors.request.use(
+      (config) => {
+        const existingId = extractCorrelationId(config.headers);
+        const correlationId = existingId ?? generateCorrelationId('http');
+        setCorrelationIdHeader(config.headers, correlationId);
+        (config as AxiosRequestConfig & { correlationId?: string }).correlationId = correlationId;
+        if (this.token) {
+          config.headers.Authorization = `Bearer ${this.token}`;
+        }
+
+        return config;
+      },
+      (error) => Promise.reject(error),
+    );
+
+    // Retry eligible transient failures. Payment requests must carry an
+    // idempotency key before being retried.
+    this.api.interceptors.response.use(
+      (response) => {
+        const correlationId =
+          extractCorrelationId(response.headers) ??
+          extractCorrelationId(response.config?.headers);
+        if (correlationId) {
+          (response as typeof response & { correlationId?: string }).correlationId = correlationId;
+          setCorrelationIdHeader(response.config?.headers, correlationId);
+        }
+        return response;
+      },
+      async (error) => {
+        const correlationId = correlationIdForError(error);
+        if (correlationId) {
+          (error as { correlationId?: string }).correlationId = correlationId;
+        }
+        const originalRequest = error.config as
+          | (AxiosRequestConfig & {
+              _retryCount?: number;
+              paymentOperation?: boolean;
+            })
+          | undefined;
+
+        if (!originalRequest || !isRetryableError(error, this.retryPolicy)) {
+          return Promise.reject(error);
+        }
+
+        if (
+          originalRequest.paymentOperation &&
+          !originalRequest.headers
+        ) {
+          return Promise.reject(error);
+        }
+
+        const attempt = incrementRetryCount(originalRequest);
+        const delayMs = computeBackoffMs(attempt - 1, error, this.retryPolicy);
+        const label = retryLabel(error);
+
+        if (_store) {
+          _store.dispatch({
+            type: "ui/setRetryStatus",
+            payload: {
+              label,
+              attempt,
+              maxAttempts: this.retryPolicy.maxAttempts,
+              nextRetryAt: Date.now() + delayMs,
+            },
+          });
+        }
+
+        await sleep(delayMs);
+
+        if (_store) {
+          _store.dispatch({ type: "ui/clearRetryStatus" });
+        }
+
+        return this.api(originalRequest);
+      },
+    );
+
+    // Refresh expired authentication tokens after a 401 response.
+    this.api.interceptors.response.use(
+      (response) => response,
+      async (error) => {
+        const correlationId =
+          correlationIdForError(error) ??
+          generateCorrelationId('http');
+        (error as { correlationId?: string }).correlationId = correlationId;
+        logger.error('[ApiService] Request failed:', {
+          correlationId,
+          status: error.response?.status,
+          code: error.code,
+          method: error.config?.method,
+        });
+
+        const originalRequest = error.config as
+          | (AxiosRequestConfig & {
+              _retry?: boolean;
+              headers?: Record<string, unknown> & {
+                Authorization?: string;
+              };
+            })
+          | undefined;
+
+        if (!originalRequest) {
+          return Promise.reject(error);
+        }
+
+        // A step-up challenge is not an expired session: let the caller prompt for
+        // re-authentication instead of refreshing or logging out (#255, ADR-0006).
+        if (error.response?.data?.code === "REAUTH_REQUIRED") {
+          return Promise.reject(error);
+        }
+
+        if (
+          error.response?.status !== 401 ||
+          originalRequest._retry
+        ) {
+          if (error.response?.status === 401) {
+            this.clearToken();
+
+            if (typeof window !== "undefined") {
+              window.location.href = "/auth/login";
+            }
+          }
+
+          return Promise.reject(error);
+        }
+
+        originalRequest._retry = true;
+
+        try {
+          const { token: newToken } =
+            await tokenRefreshService.refreshToken(
+              this.api.defaults.baseURL as string,
+            );
+
+          this.setToken(newToken);
+
+          if (originalRequest.headers) {
+            originalRequest.headers.Authorization = `Bearer ${newToken}`;
+          }
+
+          if (_store) {
+            _store.dispatch({
+              type: "auth/setToken",
+              payload: newToken,
+            });
+          }
+
+          return this.api(originalRequest);
+        } catch (refreshError) {
+          this.clearToken();
+
+          if (_store) {
+            _store.dispatch({ type: "auth/clearAuth" });
+          }
+
+          if (typeof window !== "undefined") {
+            window.location.href = "/auth/login";
+          }
+
+          return Promise.reject(refreshError);
+        }
+      },
+    );
+  private readonly client: ApiClient;
+  private readonly auth: AuthApi;
+  private readonly wallet: WalletApi;
+  private readonly chat: ChatApi;
+  private readonly contacts: ContactsApi;
+  private readonly liquidity: LiquidityApi;
+  private readonly audit: AuditApi;
+
+  constructor(client: ApiClient = apiClient) {
+    this.client = client;
+    this.auth = new AuthApi(client);
+    this.wallet = new WalletApi(client);
+    this.chat = new ChatApi(client);
+    this.contacts = new ContactsApi(client);
+    this.liquidity = new LiquidityApi(client);
+    this.audit = new AuditApi(client);
   }
 
   setStore(store: MinimalStore): void {
@@ -345,6 +530,14 @@ export class ApiService {
 
   getStore(): MinimalStore | null {
     return this.client.getStore();
+  }
+
+  getRetryPolicy(): RetryPolicy {
+    return { ...this.retryPolicy };
+  }
+
+  setRetryPolicy(policy: Partial<RetryPolicy>): void {
+    this.retryPolicy = { ...this.retryPolicy, ...policy };
   }
 
   setToken(token: string): void {
@@ -637,7 +830,27 @@ export class ApiService {
     return this.auth.verifyMfaEnrollment(data);
   }
 
-  // Wallet and Starknet management
+  async getPasskeyRegistrationOptions(email: string): Promise<ApiResponse<Record<string, unknown>>> {
+    const response = await this.api.post<ApiResponse<Record<string, unknown>>>("/auth/passkeys/register/options", { email });
+    return response.data;
+  }
+
+  async verifyPasskeyRegistration(email: string, credential: Record<string, unknown>): Promise<ApiResponse<{ registered: boolean }>> {
+    const response = await this.api.post<ApiResponse<{ registered: boolean }>>("/auth/passkeys/register/verify", { email, credential });
+    return response.data;
+  }
+
+  async getPasskeyAuthenticationOptions(email?: string): Promise<ApiResponse<Record<string, unknown>>> {
+    const response = await this.api.post<ApiResponse<Record<string, unknown>>>("/auth/passkeys/authenticate/options", email ? { email } : {});
+    return response.data;
+  }
+
+  async verifyPasskeyAuthentication(credential: Record<string, unknown>, email?: string): Promise<ApiResponse<LoginResponse["data"]>> {
+    const response = await this.api.post<ApiResponse<LoginResponse>>("/auth/passkeys/authenticate/verify", { credential, ...(email ? { email } : {}) });
+    return response.data;
+  }
+
+
 
   async deployAccount(): Promise<
     ApiResponse<{

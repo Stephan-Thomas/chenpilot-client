@@ -20,6 +20,11 @@ function resolveFormatLocale(
 /**
  * Standard asset decimal precisions on Stellar and supported networks.
  */
+export const PAYMENT_DRAFTS_STORAGE_KEY = "chenpilot_payment_drafts_v1";
+
+/**
+ * Standard asset decimal precisions on Stellar and supported networks.
+ */
 export const ASSET_PRECISION: Record<string, number> = {
   XLM: 7,
   USDC: 7,
@@ -80,14 +85,14 @@ function formatExactDecimal(
       if (targetDecimals === 0) {
         const nextDigit = parseInt(cleanFrac[0], 10);
         if (nextDigit >= 5) {
-          cleanInt = (BigInt(cleanInt) + 1n).toString();
+          cleanInt = (BigInt(cleanInt) + BigInt(1)).toString();
         }
         cleanFrac = '';
       } else {
         const nextDigit = parseInt(cleanFrac[targetDecimals], 10);
         const truncatedFrac = cleanFrac.slice(0, targetDecimals);
         if (nextDigit >= 5) {
-          const combined = BigInt(cleanInt + truncatedFrac) + 1n;
+          const combined = BigInt(cleanInt + truncatedFrac) + BigInt(1);
           const combinedStr = combined.toString();
           const totalDigits = cleanInt.length + targetDecimals;
           const padded = combinedStr.padStart(totalDigits, '0');
@@ -248,6 +253,60 @@ export function formatTransactionFee(
 }
 
 /**
+ * Return a stable calendar-day key for a transaction timestamp.
+ *
+ * The key is built from calendar parts in the same timezone used by the
+ * transaction table. It is deliberately independent of the display locale so
+ * locale changes never alter grouping identity.
+ */
+export function getTransactionCalendarDateKey(
+  date: string | Date | number | null | undefined,
+  timeZone: string = "UTC",
+): string | null {
+  if (date === null || date === undefined || date === "") return null;
+
+  const dateObj = typeof date === "string" || typeof date === "number" ? new Date(date) : date;
+  if (Number.isNaN(dateObj.getTime())) return null;
+
+  const parts = new Intl.DateTimeFormat("en-US", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    timeZone,
+  }).formatToParts(dateObj);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const year = values.year;
+  const month = values.month;
+  const day = values.day;
+
+  if (!year || !month || !day) return null;
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Format a transaction date-group heading with the user's date locale and the
+ * same UTC-by-default timezone policy as individual transaction timestamps.
+ */
+export function formatTransactionDateGroupHeading(
+  date: string | Date | number | null | undefined,
+  options?: FormatDateOptions,
+): string {
+  if (date === null || date === undefined || date === "") return "Date unavailable";
+
+  const dateObj = typeof date === "string" || typeof date === "number" ? new Date(date) : date;
+  if (Number.isNaN(dateObj.getTime())) return "Date unavailable";
+
+  const locale = resolveFormatLocale("date", options);
+  return new Intl.DateTimeFormat(locale, {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    timeZone: options?.timeZone || "UTC",
+  }).format(dateObj);
+}
+
+/**
  * Format a transaction timestamp using the application's selected locale and consistent UTC timezone.
  *
  * @param date - Date object, ISO 8601 string, or timestamp.
@@ -296,7 +355,7 @@ export function formatTransactionDate(
  * @returns Formatted address string
  */
 export function formatAddress(address: string, startChars: number = 6, endChars: number = 4): string {
-  if (!address || address.length < startChars + endChars) {
+  if (!address || address.length <= startChars + endChars) {
     return address;
   }
   return `${address.slice(0, startChars)}...${address.slice(-endChars)}`;
@@ -530,7 +589,13 @@ export function truncateText(text: string, maxLength: number, suffix: string = '
   if (text.length <= maxLength) {
     return text;
   }
-  return text.slice(0, maxLength - suffix.length) + suffix;
+  const keep = maxLength - suffix.length;
+  const sliced = text.slice(0, keep);
+  // Prefer breaking at the last word boundary inside the window so the suffix
+  // does not split a word when a space is available.
+  const lastSpace = sliced.lastIndexOf(' ');
+  const body = lastSpace > 0 ? sliced.slice(0, lastSpace + 1) : sliced;
+  return body + suffix;
 }
 
 // ─── Chat message timestamp helpers (Issue #101) ─────────────────────────────
@@ -656,4 +721,130 @@ export function groupMessagesByDay<T extends { timestamp?: string | null }>(
     separatorLabel,
     messages: msgs,
   }));
+}
+
+export const CHAT_DRAFTS_STORAGE_KEY = 'chat_drafts';
+const MAX_CHAT_DRAFTS = 20;
+const MAX_CHAT_DRAFT_HISTORY = 10;
+
+export interface ChatDraftSnapshot {
+  text: string;
+  updatedAt: number;
+}
+
+export interface ChatDraftEntry extends ChatDraftSnapshot {
+  history?: ChatDraftSnapshot[];
+}
+
+export type ChatDraftMap = Record<string, ChatDraftEntry>;
+
+function isChatDraftSnapshot(value: unknown): value is ChatDraftSnapshot {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as ChatDraftSnapshot).text === 'string' &&
+    typeof (value as ChatDraftSnapshot).updatedAt === 'number'
+  );
+}
+
+export function readChatDrafts(): ChatDraftMap {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(CHAT_DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+
+    return Object.fromEntries(
+      Object.entries(parsed).flatMap(([conversationId, value]) => {
+        if (!isChatDraftSnapshot(value)) return [];
+        const history = Array.isArray(value.history)
+          ? value.history.filter(isChatDraftSnapshot).slice(-MAX_CHAT_DRAFT_HISTORY)
+          : undefined;
+        return [[conversationId, { ...value, ...(history?.length ? { history } : {}) }]];
+      }),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function writeChatDrafts(drafts: ChatDraftMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CHAT_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+  } catch {
+    // Storage can be unavailable or full; keep the composer usable.
+  }
+}
+
+export function pruneChatDrafts(drafts: ChatDraftMap, activeConversationId?: string | null): ChatDraftMap {
+  const recent = Object.entries(drafts)
+    .sort(([, left], [, right]) => right.updatedAt - left.updatedAt)
+    .slice(0, MAX_CHAT_DRAFTS);
+  const pruned = Object.fromEntries(recent);
+  if (activeConversationId && drafts[activeConversationId]) {
+    pruned[activeConversationId] = drafts[activeConversationId];
+  }
+  return pruned;
+}
+
+export function getChatDraft(conversationId: string): string {
+  return readChatDrafts()[conversationId]?.text ?? '';
+}
+
+export function getChatDraftHistory(conversationId: string): ChatDraftSnapshot[] {
+  return readChatDrafts()[conversationId]?.history ?? [];
+}
+
+export function setChatDraft(conversationId: string, text: string, updatedAt = Date.now()): void {
+  if (!conversationId) return;
+  const drafts = readChatDrafts();
+  if (!text) {
+    clearChatDraft(conversationId);
+    return;
+  }
+  drafts[conversationId] = { ...drafts[conversationId], text, updatedAt };
+  writeChatDrafts(pruneChatDrafts(drafts, conversationId));
+}
+
+export function archiveChatDraft(conversationId: string, text: string, updatedAt = Date.now()): void {
+  if (!conversationId || !text.trim()) return;
+  const drafts = readChatDrafts();
+  const draft = drafts[conversationId] ?? { text: '', updatedAt };
+  const history = draft.history ?? [];
+  if (history.at(-1)?.text === text) return;
+  drafts[conversationId] = {
+    ...draft,
+    history: [...history, { text, updatedAt }].slice(-MAX_CHAT_DRAFT_HISTORY),
+  };
+  writeChatDrafts(pruneChatDrafts(drafts, conversationId));
+}
+
+export function clearChatDraft(conversationId: string): void {
+  if (!conversationId) return;
+  const drafts = readChatDrafts();
+  const draft = drafts[conversationId];
+  if (!draft) return;
+  if (draft.history?.length) {
+    drafts[conversationId] = { ...draft, text: '', updatedAt: Date.now() };
+  } else {
+    delete drafts[conversationId];
+  }
+  writeChatDrafts(drafts);
+}
+
+export function clearChatDraftHistory(conversationId: string): void {
+  if (!conversationId) return;
+  const drafts = readChatDrafts();
+  const draft = drafts[conversationId];
+  if (!draft) return;
+  if (draft.text) {
+    const current = { ...draft };
+    delete current.history;
+    drafts[conversationId] = current;
+  } else {
+    delete drafts[conversationId];
+  }
+  writeChatDrafts(drafts);
 }

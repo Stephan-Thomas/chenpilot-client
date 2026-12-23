@@ -171,7 +171,7 @@ export interface Contact {
 export interface CreateContactRequest {
   name: string;
   address: string;
-  tokenType: TokenType;
+  tokenType: TokenType | "STRK";
   defaultMemo?: string;
   defaultMemoType?: ContactMemoType;
   note?: string;
@@ -182,12 +182,11 @@ export interface CreateContactRequest {
 export interface UpdateContactRequest {
   name?: string;
   address?: string;
-  tokenType?: TokenType;
+  tokenType?: TokenType | "STRK";
   defaultMemo?: string;
   defaultMemoType?: ContactMemoType;
   note?: string;
-  aliases?: string[];
-  labels?: string[];
+
 }
 
 /**
@@ -337,7 +336,6 @@ export interface StellarTransaction {
    */
   memo_type?: "text" | "id" | "hash" | "return";
   direction?: TransactionDirection;
-  memo?: string;
 }
 
 /**
@@ -686,8 +684,10 @@ export interface TransactionFilters {
   type: string;
   asset: string;
   direction: string;
+  status: string;
   startDate: string;
   endDate: string;
+  accountAddress: string;
 }
 
 export interface AccountState {
@@ -732,6 +732,8 @@ export interface ContactsState {
     update: Record<string, string>;
     delete: Record<string, string>;
   };
+  /** Contacts optimistically removed pending backend confirmation (undo window). */
+  pendingDeletion: Contact[];
 }
 
 export interface ChatState {
@@ -784,6 +786,7 @@ export interface ButtonProps {
   onClick?: () => void;
   type?: "button" | "submit" | "reset";
   className?: string;
+  title?: string;
 }
 
 export interface InputProps
@@ -806,7 +809,7 @@ export interface ModalProps {
   danger?: boolean;
 }
 
-export interface CardProps {
+export interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
   title?: string;
   subtitle?: string;
   children: React.ReactNode;
@@ -972,6 +975,8 @@ export interface SendPaymentRequest {
   memoType?: "none" | "text" | "id" | "hash";
   recipientContactId?: string;
   idempotencyKey?: string;
+  fee?: string;
+  feeSource?: "estimated" | "confirmed";
 }
 
 export interface PaymentSubmissionResult {
@@ -1015,7 +1020,7 @@ export interface ContactPickerState {
 }
 
 export interface ContactPickerProps {
-  contacts: Contact[];
+  contacts: Array<Contact | ContactSelection>;
   onSelect: (contact: ContactSelection) => void;
   onClose: () => void;
   isOpen: boolean;

@@ -4,10 +4,12 @@ import React, { useEffect } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAppDispatch, useAppSelector } from '@/store';
 import { getContacts } from '@/store/slices/contactsSlice';
+import { getBalance } from '@/store/slices/accountSlice';
 import { ChatLayout } from '@/components/layout/ChatLayout';
 import { OfflineIndicator } from '@/components/chat/OfflineIndicator';
 import SendPaymentForm from '@/components/payment/SendPaymentForm';
-import { PaymentStatusResult, SendPaymentRequest } from '@/types';
+import BatchPaymentForm from '@/components/payment/BatchPaymentForm';
+import { PaymentStatusResult, PaymentSubmissionResult, SendPaymentRequest } from '@/types';
 import apiService from '@/services/api';
 import { normalizeApiError } from '@/services/apiErrors';
 import { StellarNetworkBadge } from '@/components/wallet/StellarNetworkBadge';
@@ -21,9 +23,12 @@ interface NativeBalanceBreakdown {
 }
 
 export default function SendPaymentPage() {
+  const [multipleRecipients, setMultipleRecipients] = React.useState(false);
+  const [batchWorkflowLocked, setBatchWorkflowLocked] = React.useState(false);
   const router = useRouter();
   const searchParams = useSearchParams();
-  const initialContactId = searchParams.get('contactId') ?? undefined;
+const initialContactId = searchParams.get('contactId') ?? undefined;
+  const initialPaymentUri = searchParams.get('paymentUri') ?? searchParams.get('uri') ?? undefined;
   const dispatch = useAppDispatch();
   const { isAuthenticated, user } = useAppSelector((state) => state.auth);
   const { list: contacts, isLoading: contactsLoading } = useAppSelector(
@@ -112,6 +117,48 @@ export default function SendPaymentPage() {
               // accidental self-transfers.  This is a UX guard only.
               senderAddress={user?.address}
             />
+            <div className="mb-6 flex gap-2" role="group" aria-label="Payment workflow">
+<Button
+  type="button"
+  variant={multipleRecipients ? 'secondary' : 'primary'}
+  aria-pressed={!multipleRecipients}
+  disabled={batchWorkflowLocked}
+  onClick={() => setMultipleRecipients(false)}
+>
+  Single payment
+</Button>
+<Button
+  type="button"
+  variant={multipleRecipients ? 'primary' : 'secondary'}
+  aria-pressed={multipleRecipients}
+  disabled={batchWorkflowLocked}
+  onClick={() => setMultipleRecipients(true)}
+>
+  Multiple recipients
+</Button>
+            </div>
+            {multipleRecipients ? (
+<BatchPaymentForm
+  onSubmit={handleSendPayment}
+  onCheckStatus={handleCheckPaymentStatus}
+  onBalanceRefresh={async () => { await dispatch(getBalance()).unwrap(); }}
+  isOnline={isOnline}
+  senderAddress={user?.address}
+  onWorkflowLockedChange={setBatchWorkflowLocked}
+/>
+            ) : (
+<SendPaymentForm
+  onSubmit={handleSendPayment}
+  onCheckStatus={handleCheckPaymentStatus}
+  onBalanceRefresh={async () => { await dispatch(getBalance()).unwrap(); }}
+  contacts={contacts}
+  isLoading={contactsLoading}
+  isOnline={isOnline}
+  initialContactId={initialContactId}
+  initialPaymentUri={initialPaymentUri}
+  senderAddress={user?.address}
+/>
+            )}
           </div>
         </div>
       </div>

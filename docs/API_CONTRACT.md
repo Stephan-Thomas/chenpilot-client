@@ -21,7 +21,7 @@ To keep service interactions cohesive and maintainable, API interactions are par
 - **AuthApi (`src/services/api/auth.ts`)**: Authentication, user profile, session management, and MFA.
 - **WalletApi (`src/services/api/wallet.ts`)**: Starknet/Stellar wallet, account status, deployment, funding, transactions, payments, and trustlines.
 - **ChatApi (`src/services/api/chat.ts`)**: AI agent queries, tool execution, memory, chat history, and prompt versions.
-- **ContactsApi (`src/services/api/contacts.ts`)**: Contact list management and CRUD operations.
+- **ContactsApi (`src/services/api/contacts.ts`)**: Contact list management, CRUD operations, and multi-device backend-backed contact synchronization with conflict handling and explicit account boundaries.
 - **LiquidityApi (`src/services/api/liquidity.ts`)**: Liquidity pool statistics.
 - **AuditApi (`src/services/api/audit.ts`)**: Audit log querying and exports.
 
@@ -42,6 +42,18 @@ All domain modules share a single configured `ApiClient` instance (`src/services
 
 	Not all methods use this envelope: login/register have dedicated response types, balance has its own shape, and agent responses use `result`.
 
+## Contact Synchronization Contract (#sync-contacts)
+
+Contacts can be synchronized across signed-in devices via `ContactsApi` (`src/services/api/contacts.ts`).
+
+- **Endpoint**: `POST /contacts/sync`
+- **Request Payload**: `{ contacts: ContactSyncItem[]; lastSyncedAt?: string; deviceId?: string }`
+- **Conflict Handling**: The backend resolves conflicts using a Last-Write-Wins (LWW) strategy based on `updatedAt` timestamps or explicit version counters, returning merged contact lists and unresolved conflict markers when manual resolution is required.
+- **Account Boundaries**: Contact sync requests are scoped to the authenticated user bearer token's account boundaries; cross-account contact leakage is strictly prohibited by backend authorization.
+
+## Payment Memos and Requirements
+
+When submitting payments (`POST /payments` or equivalent wallet transfer endpoints), destinations may specify memo requirements (`text`, `id`, or `hash`). The frontend distinguishes optional user notes from mandatory destination memos, validating format constraints (max lengths: text 28 chars, id 20 digits, hash 64 hex chars) and incorporating memo type and requirements into the final transaction review and request payload.
 ## Error Handling And User Messages
 
 - **Normalized API Error Boundary (#323)**: At service boundaries, errors are normalized into typed `NormalizedApiError` instances via `normalizeApiError`:
@@ -484,6 +496,19 @@ Protected settings actions include password changes, MFA changes, and device man
 - Storage & Security: The client **never** persists MFA secrets, temporary OTP codes, or recovery codes in `localStorage` or `sessionStorage`. All sensitive values reside in volatile React state and are cleared on component unmount, cancellation, or flow completion.
 - Blockers: Production MFA cannot be marked enabled for accounts until the backend implements and confirms the `/auth/mfa/enroll` and `/auth/mfa/verify` routes.
 
+### Passkey Authentication (Proposed)
+
+Passkey support is browser-gated (`window.PublicKeyCredential` plus `navigator.credentials.create/get`) and requires HTTPS or `localhost`. The backend owns enrollment and authentication challenges, credential-to-user binding, origin/RP-ID validation, signature verification, and replay protection. The client never stores private-key or authenticator secret material.
+
+| Operation | Proposed endpoint | Client behavior |
+| --- | --- | --- |
+| Registration challenge | `POST /auth/passkeys/register/options` `{ email }` | Requests server challenge/options; creates a resident credential when supported. |
+| Registration verify | `POST /auth/passkeys/register/verify` `{ email, credential }` | Verifies the serialized public-key credential and only reports success after backend confirmation. |
+| Authentication challenge | `POST /auth/passkeys/authenticate/options` `{ email? }` | Requests discoverable or account-scoped authentication options. |
+| Authentication verify | `POST /auth/passkeys/authenticate/verify` `{ email?, credential }` | Verifies the assertion; a supported response supplies the existing login `user` and `token` session shape. |
+
+A 404/501 or unsupported browser falls back to password and Google sign-in. Registration is optional after account creation.
+
 ### Data Export Fallbacks
 
 `exportUserData()` tries these paths in order, moving to the next only on HTTP 404. Each successful response is consumed as a binary `Blob`, not JSON. The method accepts `{ onProgress, signal }` options: `onProgress` receives `{ loaded, total, percent }` download progress (percent is omitted when the total size is unknown) and `signal` aborts the in-flight request so the settings UI can offer cancellation. It resolves to `{ blob, fileName, mimeType }`: `fileName` is parsed from the response `Content-Disposition` header and sanitized (path separators, traversal and malformed headers fall back to `chenpilot-account-export.json`), and `mimeType` comes from the response `Content-Type` (falling back to `application/octet-stream` when absent or malformed).
@@ -553,6 +578,8 @@ The send-payment UI now requires explicit confirmation before calling the paymen
 | `GET /payments/status?idempotencyKey=<uuid>` | Same idempotency key from the original submit | `{"success":true,"data":{"status":"pending|submitted|confirmed|failed","transactionHash":"<hash>"}}` | A transport failure, timeout, or 5xx leaves the UI in an outcome-unknown state with a status-check action; it must not resubmit automatically. A definitive 4xx is shown as a failed submission. |
 
 The backend should return an explicit `confirmed` result only after it has authoritative confirmation. A `not_found` or unavailable status is not permission to resubmit: the client retains the original key and asks the user to check again. Ensure `/payments/status` is scoped to the authenticated user and does not disclose another user's payment status.
+
+The send page's multiple-recipient workflow accepts at most 10 entries and submits them sequentially as independent `POST /payments` operations. Each entry receives its own idempotency key and status lookup; this is not an atomic or server-side batch operation. The UI reports each result separately, and a failure does not roll back payments already confirmed.
 
 ## Contacts Endpoints
 
@@ -685,7 +712,10 @@ The admin audit screen (`/admin/audit`) is a privileged management surface for r
 - **Client-Side Role Checks Are Never Authorization:**
   Client-side state (such as `user.role` or Redux auth state) is advisory and used exclusively for UI feedback (e.g. navigation labels, role indicators). The backend authorization middleware is the sole authoritative gate. The frontend must always coordinate with the backend authorization contract by requesting `/audit` and evaluating server status codes. A client-side claim of admin status must never bypass server-side authorization.
 
-### Endpoints
+### Memo Requirements
+Destinations may specify whether a memo is strictly required or optional.
+
+## Endpoints
 
 | Endpoint | Request example | Success response example | UI surface / behavior |
 | --- | --- | --- | --- |
